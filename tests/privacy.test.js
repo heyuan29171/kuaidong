@@ -17,7 +17,7 @@ function fixture() {
         },
         style: {}, clientHeight: 480, appendChild() {}, replaceChildren() {}, remove() {},
         addEventListener(event, fn) { this.listeners[event] = fn },
-        querySelector: element,
+        querySelector: element, querySelectorAll:()=>[],
         click() { if (!this.disabled) return (this.onclick || this.listeners.click)?.() },
       };
       elements.set(name, el);
@@ -34,8 +34,8 @@ function fixture() {
       rksOf:()=>1, syncToFile:async()=>true, Settings:{calMs:0},
       BestStore:{data:{},get(){},update:()=>({isNew:false})},
     },
-    Training: {bind(){},record(){},refresh(){},trend:()=>"",review:()=>"",lane:()=>0},
-    AudioEngine: {ensureCtx:()=>({currentTime:0}), currentTime:()=>0.7, sfxHit(){}, playNote(){}, stopBGM(){},silence(){}},
+    Training: {bind(){},record(){},refresh(){},trend:()=>"",review:()=>"",lane:()=>0,accuracyRate:(v,n)=>v/n},
+    AudioEngine: {ensureCtx:()=>({currentTime:0}), currentTime:()=>0.7, sfxHit(){}, sfxMiss(){}, playNote(){}, stopBGM(){},silence(){}},
     Editor: {redraw(){},stopPlay(){}}, performance, requestAnimationFrame(){}, cancelAnimationFrame(){},
     setInterval(){},clearInterval(){},setTimeout(){},clearTimeout(){},
     fetch:async(url,options)=>{
@@ -101,6 +101,56 @@ test("practice and custom scores stay local, even with a matching chart id",()=>
     assert.equal(element("btn-offer-rank").hidden,true);
     assert.equal(calls.length,0);
   }
+});
+
+test("touch calibration applies a late tap as a positive offset and caps it at 200ms", () => {
+  for (const delay of [0.08, 0.24, -0.1]) {
+    const {ctx,element,calls}=fixture();
+    let now=0, tick;
+    Object.assign(ctx.AudioEngine,{currentTime:()=>now,kick(){},hat(){},playPad(){},pluck(){}});
+    ctx.setInterval=fn=>{tick=fn};
+    ctx.SongLib.Settings.setCal=ms=>ctx.SongLib.Settings.calMs=Math.max(-200,Math.min(200,ms));
+    element("calib-start").click();
+    const zone=element("calib-play");
+    zone.getBoundingClientRect=()=>({left:24,width:320});
+    for (let beat=0;beat<8;beat++) {
+      now=0.8+beat*1.6+delay;
+      tick();
+      zone.listeners.pointerdown({button:0,clientX:beat%2?300:50,currentTarget:zone,preventDefault(){}});
+    }
+    assert.equal(element("calib-apply").hidden,false);
+    element("calib-apply").click();
+    assert.equal(ctx.SongLib.Settings.calMs,Math.min(200,delay*1000));
+    assert.equal(calls.length,0);
+  }
+});
+
+test("interrupted hold is not counted toward the best combo", () => {
+  const {ctx,element,song} = fixture();
+  ctx.Game.loadSong({...song,notes:[{lane:0,time:0.5,dur:1}]});
+  ctx.Game.start();
+  ctx.Game.handleKey({key:";",code:"Semicolon",preventDefault(){}});
+  ctx.Training.lane = () => -1;
+  ctx.Game.handleKeyUp({key:":",code:"Semicolon"});
+  ctx.Game.finish();
+  assert.equal(element("res-maxcombo").textContent,0);
+  assert.equal(element("res-miss").textContent,1);
+  assert.equal(element("res-score").textContent,0);
+});
+test("backgrounded loading pauses immediately at start", () => {
+  const {ctx,song} = fixture();
+  ctx.document.hidden = true;
+  ctx.Game.loadSong(song);
+  ctx.Game.start();
+  assert.equal(ctx.Game.isPaused(),true);
+});
+test("invalid results are rejected before crossing the network", async () => {
+  const {ctx,calls}=fixture();
+  const valid={songId:"rain",playerId:"KDabcdef12",score:100,rate:80};
+  for (const invalid of [{score:0},{score:10000001},{rate:-1},{rate:101},{rate:50.5},{songId:"custom"}]) {
+    assert.equal((await ctx.Leaderboard.submit({...valid,...invalid})).ok,false);
+  }
+  assert.equal(calls.length,0);
 });
 
 test("submission strips extraneous player and file data", async()=>{

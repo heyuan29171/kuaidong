@@ -413,19 +413,72 @@
     try { localStorage.setItem(key, JSON.stringify(val)); } catch (e) {}
   }
 
+  let revision = 0;
+  const isRecord = value => value && typeof value === "object" && !Array.isArray(value);
+  const inRange = (value, low, high) => Number.isFinite(value) && value >= low && value <= high;
+
+  function parseBest(best) {
+    if (!isRecord(best)) throw new Error("成绩格式有误");
+    for (const [id, row] of Object.entries(best)) {
+      if (!/^[a-z0-9][a-z0-9_-]*$/i.test(id) || !isRecord(row) ||
+          !Number.isSafeInteger(row.score) || row.score < 0 ||
+          !Number.isSafeInteger(row.maxCombo) || row.maxCombo < 0 ||
+          !inRange(row.rate, 0, 100) || (row.date != null && typeof row.date !== "string")) {
+        throw new Error("存档里的成绩有误");
+      }
+    }
+    return best;
+  }
+  function parseCustom(custom) {
+    if (!Array.isArray(custom)) throw new Error("谱面列表格式有误");
+    const ids = new Set(BUILTIN.map(s => s.id));
+    for (const song of custom) {
+      if (!isRecord(song) || (song.artist != null && typeof song.artist !== "string") ||
+          (song.audioId != null && typeof song.audioId !== "string") || !inRange(song.volume ?? 0.3, 0, 1) ||
+          typeof song.id !== "string" || !/^[a-z0-9][a-z0-9_-]*$/i.test(song.id) ||
+          ids.has(song.id) || typeof song.title !== "string" || !inRange(song.bpm, 1, 1000) ||
+          !inRange(song.offset ?? 0, -3600, 3600) || !Array.isArray(song.notes) ||
+          song.notes.some(n => !isRecord(n) || ![0, 1].includes(n.lane) || !inRange(n.time, 0, 86400) ||
+            !inRange(n.dur ?? 0, 0, 86400) || !inRange(n.midi ?? 72, 0, 127))) {
+        throw new Error("存档里的谱面有误");
+      }
+      ids.add(song.id);
+      // A restored user chart must never be treated as a built-in or a practice session.
+      song.source = "custom";
+      delete song.practice;
+      delete song.audioBuf;
+      delete song.prog;
+      Object.assign(song, calcDifficulty(song));
+    }
+    return custom;
+  }
+  function parseSettings(settings) {
+    if (!isRecord(settings) || !inRange(settings.calMs ?? 0, -200, 200) ||
+        !inRange(settings.noteSpeed ?? 1.3, 0.5, 2.5)) throw new Error("校准或流速设置有误");
+    if (Array.isArray(settings.runs)) settings.runs = settings.runs.slice(-200);
+    return settings;
+  }
+  function localRecord(key, parse, fallback) {
+    try { return parse(loadJSON(key, fallback)); } catch { return fallback; }
+  }
+
   const CustomStore = {
-    list: loadJSON(CUSTOM_KEY, []),
+    list: localRecord(CUSTOM_KEY, parseCustom, []),
     add(song) {
+      revision++;
       song.id = "c_" + Date.now().toString(36);
+      while (this.list.some(s => s.id === song.id)) song.id += "_";
       song.source = "custom";
       song.volume = song.volume || 0.3;
       Object.assign(song, calcDifficulty(song));
       this.list.push(song);
       saveJSON(CUSTOM_KEY, this.list);
       dbPut("custom", this.list);
+      syncToFile();
       return song;
     },
     remove(id) {
+      revision++;
       this.list = this.list.filter((s) => s.id !== id);
       saveJSON(CUSTOM_KEY, this.list);
       dbPut("custom", this.list);
@@ -434,19 +487,20 @@
         delete BestStore.data[id];
         saveJSON(BEST_KEY, BestStore.data);
         dbPut("best", BestStore.data);
-        syncToFile();
       }
+      syncToFile();
     },
   };
 
   /* ---------- 最佳成绩 ---------- */
   const BestStore = {
-    data: loadJSON(BEST_KEY, {}),
+    data: localRecord(BEST_KEY, parseBest, {}),
     get(id) { return this.data[id] || null; },
     update(id, stats) {
       const prev = this.data[id] || { score: 0, maxCombo: 0, rate: 0 };
       const isNew = stats.score > prev.score;
-      if (isNew || stats.score === prev.score) {
+      if (isNew || (stats.score === prev.score && stats.maxCombo >= prev.maxCombo)) {
+        revision++;
         this.data[id] = {
           score: stats.score,
           maxCombo: stats.maxCombo,
@@ -455,7 +509,6 @@
         };
         saveJSON(BEST_KEY, this.data);
         dbPut("best", this.data);
-        syncToFile();
       }
       return { prev, isNew };
     },
@@ -464,7 +517,7 @@
   /* ---------- 全局设置（判定校准偏移，毫秒） ---------- */
   const Settings = {
     key: "kd_settings",
-    data: (function () { try { return JSON.parse(localStorage.getItem("kd_settings") || "{}"); } catch (e) { return {}; } })(),
+    data: localRecord("kd_settings", parseSettings, {}),
     get calMs() { return typeof this.data.calMs === "number" ? this.data.calMs : 0; },
     setCal(ms) {
       this.data.calMs = Math.max(-200, Math.min(200, Math.round(ms)));
@@ -510,16 +563,44 @@
   }
   function restore(jsonStr) {
     const d = JSON.parse(jsonStr);
-    if (!d || typeof d !== "object") throw new Error("格式不正确");
-    if (d.best) { BestStore.data = d.best; saveJSON(BEST_KEY, d.best); }
-    if (d.custom) { CustomStore.list = d.custom; saveJSON(CUSTOM_KEY, d.custom); }
-    if (d.settings) { Settings.data = d.settings; try { localStorage.setItem(Settings.key, JSON.stringify(d.settings)); } catch (e) {} }
+    if (!isRecord(d) || (d.v != null && d.v !== 1) || !["best", "custom", "settings"].some(k => k in d)) {
+      throw new Error("无法识别这个存档或版本");
+    }
+    // Validate every section before touching the player's existing records.
+    const changes = [];
+    if ("best" in d) changes.push([BEST_KEY, parseBest(d.best), "best"]);
+    if ("custom" in d) changes.push([CUSTOM_KEY, parseCustom(d.custom), "custom"]);
+    if ("settings" in d) changes.push([Settings.key, parseSettings(d.settings), "settings"]);
+    const original = [];
+    try {
+      for (const [key, value] of changes) {
+        const previous = localStorage.getItem(key);
+        localStorage.setItem(key, JSON.stringify(value));
+        original.push([key, previous]);
+      }
+    } catch {
+      for (const [key, previous] of original.reverse()) {
+        if (previous === null) localStorage.removeItem(key);
+        else localStorage.setItem(key, previous);
+      }
+      throw new Error("浏览器未能保存，请检查本地存储权限和空间");
+    }
+    revision++;
+    for (const [, value, type] of changes) {
+      if (type === "settings") Settings.data = value;
+      else {
+        if (type === "best") BestStore.data = value;
+        else CustomStore.list = value;
+        dbPut(type, value);
+      }
+    }
     return true;
   }
 
   /* 清空玩家记录：删除成绩、自编曲、设置、自制曲音频与文件夹授权（best、custom、audio 前缀、dirHandle）；
      游戏资源（内置曲音频缓存 builtin_audio 前缀）一律不动，避免清数据导致游戏无声 */
   function clearAll() {
+    revision++;
     try { localStorage.removeItem(BEST_KEY); } catch (e) {}
     try { localStorage.removeItem(CUSTOM_KEY); } catch (e) {}
     try { localStorage.removeItem(Settings.key); } catch (e) {}
@@ -605,28 +686,38 @@
     });
   }
   function setDirHandle(h) {
+    revision++;
     dirHandle = h;
     if (h) dbPut("dirHandle", h);
   }
-  async function saveToFile() {
-    if (!dirHandle) return false;
+  async function saveToFile(handle = dirHandle) {
+    if (!handle) return false;
     try {
-      const fh = await dirHandle.getFileHandle("kuaidong-save.json", { create: true });
+      const fh = await handle.getFileHandle("kuaidong-save.json", { create: true });
       const w = await fh.createWritable();
       await w.write(backup());
       await w.close();
       return true;
     } catch (e) { return false; }
   }
-  async function loadFromFile() {
-    if (!dirHandle) return null;
+  async function loadFromFile(handle = dirHandle) {
+    if (!handle) return null;
     try {
-      const fh = await dirHandle.getFileHandle("kuaidong-save.json");
+      const fh = await handle.getFileHandle("kuaidong-save.json");
       const f = await fh.getFile();
       return await f.text();
-    } catch (e) { return null; }
+    } catch (err) {
+      if (err?.name === "NotFoundError") return null;
+      throw new Error("无法读取原存档，未写入文件。请检查文件夹权限。");
+    }
   }
-  function syncToFile() { return saveToFile(); }
+  let fileQueue = Promise.resolve();
+  function syncToFile() {
+    const target = dirHandle;
+    if (!target) return Promise.resolve(false);
+    fileQueue = fileQueue.then(() => target === dirHandle && saveToFile(target));
+    return fileQueue;
+  }
 
   /* ---------- BGM 音频持久化（存 IndexedDB，key 为 audio_<id>） ---------- */
   function saveAudio(id, arrayBuffer) { return dbPut("audio_" + id, arrayBuffer); }
@@ -664,41 +755,46 @@
     });
   }
 
-  /* 页面加载：优先从 IndexedDB 恢复数据（file:// 下比 localStorage 稳定） */
-  (async function restoreFromIDB() {
-    try {
-      let changed = false;
-      const d = await dbGet("best");
-      if (d && typeof d === "object" && Object.keys(d).length) {
-        BestStore.data = d;
-        saveJSON(BEST_KEY, d);
+  // localStorage may contain a newer import, including a deliberately empty save.
+  // Slow reads must never undo a restore, a new score, or a clear during startup.
+  (async function recover() {
+    const initial = revision;
+    const [best, custom, folder] = await Promise.all([dbGet("best"), dbGet("custom"), dbGet("dirHandle")]);
+    if (revision !== initial) return;
+    const missing = key => {
+      try { return localStorage.getItem(key) === null; } catch { return true; }
+    };
+    let changed = false;
+    if (missing(BEST_KEY) && best) {
+      try {
+        BestStore.data = parseBest(best);
+        saveJSON(BEST_KEY, best);
         changed = true;
-      }
-      const c = await dbGet("custom");
-      if (Array.isArray(c) && c.length) {
-        CustomStore.list = c;
-        saveJSON(CUSTOM_KEY, c);
+      } catch {}
+    }
+    if (missing(CUSTOM_KEY) && custom) {
+      try {
+        CustomStore.list = parseCustom(custom);
+        saveJSON(CUSTOM_KEY, custom);
         changed = true;
-      }
-      if (changed) window.dispatchEvent(new Event("kd-restored"));
-    } catch (e) {}
-  })();
-
-  /* 页面加载：若本地存储为空，尝试从文件夹存档自动恢复 */
-  (async function autoRestore() {
-    try {
-      const h = await dbGet("dirHandle");
-      if (h) {
-        dirHandle = h;
-        if (!Object.keys(BestStore.data).length) {
-          const txt = await loadFromFile();
-          if (txt) {
-            try { restore(txt); } catch (e) {}
-            window.dispatchEvent(new Event("kd-restored"));
+      } catch {}
+    }
+    if (folder) {
+      dirHandle = folder;
+      if (!changed && [BEST_KEY, CUSTOM_KEY, Settings.key].every(missing)) {
+        try {
+          const txt = await loadFromFile(folder);
+          if (revision === initial && txt && [BEST_KEY, CUSTOM_KEY, Settings.key].every(missing)) {
+            restore(txt);
+            changed = true;
           }
+        } catch {
+          // Do not overwrite an unreadable file on the next score update.
+          dirHandle = null;
         }
       }
-    } catch (e) {}
+    }
+    if (changed) window.dispatchEvent(new Event("kd-restored"));
   })();
 
   function exportJSON(song) {
@@ -725,6 +821,14 @@
     const utf8 = (s) => unescape(encodeURIComponent(String(s == null ? "" : s)));
     const t = utf8(song.title || "未命名曲目");
     const a = utf8(song.artist || "");
+    if (t.length > 255 || a.length > 255) throw new Error("曲名或作者超过 255 字节，请缩短后再分享。");
+    if (!inRange(song.bpm, 1, 655.35) || !inRange(song.offset ?? 0, -32.768, 32.767)) {
+      throw new Error("BPM 或偏移超出口令范围，请改用导出谱面。");
+    }
+    if (!song.notes?.length || song.notes.length > 20000 ||
+        song.notes.some(n => !inRange(n.time, 0, 262.143) || !inRange(n.dur ?? 0, 0, 327.67))) {
+      throw new Error("口令最多容纳 20000 个音符，最晚起点为 262.143 秒。请检查谱面或改用导出。");
+    }
     put8(0x4b); put8(0x44); put8(0x31);                       /* "KD1" */
     put8(Math.min(255, t.length));
     for (let i = 0; i < t.length; i++) put8(t.charCodeAt(i));
@@ -790,7 +894,7 @@
     const offset = (read(2) - 32768) / 1000;
     const volume = read(1) / 100;
     const n = read(2);
-    if (n > 20000) throw new Error("音符数量异常");
+    if (!n || n > 20000 || bpm < 1 || volume > 1) throw new Error("口令中的节拍、音量或音符数量异常");
     let acc = 0, nbits = 0;
     const get = (len) => {
       let v = 0;

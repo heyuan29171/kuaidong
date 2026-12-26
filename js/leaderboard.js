@@ -5,6 +5,9 @@
   const songs = new Set('twinkle cloud star rain storm blaze shadow'.split(' '));
   const isConfigured = () => /^https:\/\/[^/?#@]+(?:\/[^?#]*)?$/.test(API_BASE);
   const newAlias = () => 'KD'+crypto.getRandomValues(new Uint32Array(1))[0].toString(16).padStart(8,'0');
+  const valid = r => r && typeof r.playerId === 'string' && /^KD[a-f0-9]{8}$/.test(r.playerId)
+    && Number.isSafeInteger(r.score) && r.score > 0 && r.score <= 10000000
+    && Number.isInteger(r.rate) && r.rate >= 0 && r.rate <= 100;
   async function request(query, data) {
     if (!isConfigured()) throw new Error('排行榜未配置');
     const controller=new AbortController();
@@ -27,16 +30,13 @@
   async function fetchTop(id) {
     if (!songs.has(id)) return [];
     const {scores}=await request('?song='+id);
-    if (!Array.isArray(scores) || !scores.every(r => r && typeof r.playerId==='string' &&
-        /^KD[a-f0-9]{8}$/.test(r.playerId) && Number.isSafeInteger(r.score) &&
-        r.score>0 && Number.isInteger(r.rate) && r.rate>=0 && r.rate<=100)) {
+    if (!Array.isArray(scores) || !scores.every(valid)) {
       throw new Error('榜单格式异常');
     }
     return scores.slice(0,10).map(({playerId,score,rate})=>({playerId,score,rate}));
   }
   async function submit({songId,playerId,score,rate}) {
-    if (!songs.has(songId) || typeof playerId!=='string' || !/^KD[a-f0-9]{8}$/.test(playerId)
-        || !Number.isSafeInteger(score) || !Number.isInteger(rate)) return {ok:false,reason:'无效成绩'};
+    if (!songs.has(songId) || !valid({playerId,score,rate})) return {ok:false,reason:'无效成绩'};
     await request('',{songId,playerId,score,rate});
     return {ok:true};
   }

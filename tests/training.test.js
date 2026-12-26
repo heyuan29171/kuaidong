@@ -3,7 +3,15 @@ const assert = require("node:assert/strict");
 global.window = {};
 global.SongLib = { Settings: { data: {} } };
 require("../js/training.js");
-const { segment, review, lane, record, trend } = window.Training;
+const { segment, review, lane, record, trend, accuracyRate } = window.Training;
+test("hundred percent requires every note to be perfect, including lane review", () => {
+  assert.equal(accuracyRate(0, 0), 0);
+  assert.equal(accuracyRate(30000, 300), 100);
+  assert.equal(accuracyRate(29980, 300), 99);
+  assert.equal(accuracyRate(29900, 300), 99);
+  const hits = Array.from({length:299},()=>({lane:0,result:"perfect",delta:0}));
+  assert.match(review(hits.concat([{lane:0,result:"good",delta:0.09}])), /左轨达成率 99%/);
+});
 
 test("slice on rounded bar boundaries and truncate sustained notes", () => {
   const chart = { bpm: 120, notes: [{ time: 0 }, { time: 2, dur: 3 }, { time: 4 }] };

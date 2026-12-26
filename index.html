@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>快动 · 双轨下落音乐游戏</title>
-<link rel="stylesheet" href="css/style.css?v=43" />
+<link rel="stylesheet" href="css/style.css?v=44" />
 <link rel="manifest" href="manifest.webmanifest" />
 <meta name="theme-color" content="#0b0e1a" />
 <link rel="icon" href="img/kd-192.png" />
@@ -16,7 +16,7 @@
   <div class="brand">快动 <span>KUAIDONG</span></div>
   <nav class="nav">
     <button data-view="menu" class="active">曲库</button>
-    <button data-view="game">游玩</button>
+    <button data-view="game" title="从第一首内置曲开始">快速开局</button>
     <button data-view="editor">谱面编辑</button>
     <button data-view="tutorial">编辑教程</button>
   </nav>
@@ -150,7 +150,7 @@
     <div class="editor-head">
       <button id="btn-editor-back" class="btn ghost">返回曲库</button>
       <input id="ed-title" class="ed-input" placeholder="曲名" />
-      <label>BPM <input id="ed-bpm" class="ed-num" type="number" value="120" min="40" max="300" /></label>
+      <label>BPM <input id="ed-bpm" class="ed-num" type="number" value="120" min="40" max="300" step="any" /></label>
       <label>偏移(秒) <input id="ed-offset" class="ed-num" type="number" value="0.6" step="0.05" /></label>
       <label>吸附 <select id="ed-snap"><option value="4">1/4</option><option value="2">1/8</option><option value="1">1/16</option><option value="0">关闭</option></select></label>
       <button id="btn-play" class="btn">播放 / 暂停</button>
@@ -253,7 +253,7 @@
 <div id="calib-modal" class="modal hidden">
   <div class="modal-box calib-box">
     <h3>判定校准</h3>
-    <p class="hint">正数 = 音符提前下落，负数 = 音符延后下落。可手动微调，或用下面的敲击校准自动测出你的按键与节拍的差距。</p>
+    <p class="hint">总是按晚了就调高数值，按早了就调低。正数让判定时间延后，负数让它提前，范围为 ±200 ms。</p>
     <div class="calib-row">
       <button id="calib-minus" class="btn">-5 ms</button>
       <b id="calib-val">0</b> ms
@@ -271,7 +271,7 @@
       <div class="calib-lane calib-lane-0"><span class="calib-key">A S D F</span></div>
       <div class="calib-lane calib-lane-1"><span class="calib-key">J K L ;</span></div>
       <div class="calib-judge"></div>
-      <div class="calib-status" id="calib-status">点“开始敲击校准”，跟着节拍敲击对应轨道的键，测量按键与音符的差距</div>
+      <div class="calib-status" id="calib-status">点「开始敲击校准」，跟着节拍点左右轨道，或按对应键。</div>
     </div>
 
     <div class="calib-actions">
@@ -315,7 +315,7 @@
   <div class="modal-box">
     <h3>提交匿名成绩</h3>
     <p class="sub">点击「确认提交」会向腾讯云发送曲目编号、随机代号、分数和达成率。网关能看到你的 IP 地址和浏览器请求信息。进入前十后，代号、分数和达成率会公开显示。</p>
-    <p id="rank-submit-status" class="hint"></p>
+    <p id="rank-submit-status" class="hint" role="status"></p>
     <div class="calib-ops">
       <button id="btn-rank-submit" class="btn primary">确认提交</button>
       <button id="btn-rank-submit-cancel" class="btn ghost">取消</button>
@@ -344,12 +344,12 @@
 
 <footer class="footer">双轨下落 · 内置合成曲 · 谱面编辑器 · 浏览器直接游玩 · <a href="https://github.com/heyuan29171/kuaidong" target="_blank" rel="noopener">GitHub 仓库</a> · <a href="https://github.com/heyuan29171/kuaidong" target="_blank" rel="noopener">点个 ⭐</a></footer>
 
-<script src="js/song.js?v=43"></script>
-  <script src="js/audio.js?v=43"></script>
-  <script src="js/training.js?v=43"></script>
-  <script src="js/game.js?v=43"></script>
-  <script src="js/leaderboard.js?v=43"></script>
-  <script src="js/editor.js?v=43"></script>
-  <script src="js/main.js?v=43"></script>
+<script src="js/song.js?v=44"></script>
+  <script src="js/audio.js?v=44"></script>
+  <script src="js/training.js?v=44"></script>
+  <script src="js/game.js?v=44"></script>
+  <script src="js/leaderboard.js?v=44"></script>
+  <script src="js/editor.js?v=44"></script>
+  <script src="js/main.js?v=44"></script>
 </body>
 </html>

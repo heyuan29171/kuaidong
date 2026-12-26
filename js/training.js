@@ -56,11 +56,16 @@
     function accuracy(lane) {
       const group = notes.filter(n => n.lane === lane);
       const points = group.reduce((v, n) => v + (n.result === "perfect" ? 100 : n.result === "good" ? 80 : 0), 0);
-      return group.length ? Math.round(points / group.length) + "%" : "—";
+      return group.length ? accuracyRate(points, group.length) + "%" : "—";
     }
     return "偏早 " + early + " · 偏晚 " + late + " · 平均绝对误差 " +
       (hits.length ? Math.round(error * 1000 / hits.length) + " ms" : "—") +
       "\n左轨达成率 " + accuracy(0) + " · 右轨达成率 " + accuracy(1);
+  }
+  // Near-perfect runs must never round up to a full clear.
+  function accuracyRate(points, count) {
+    if (!count) return 0;
+    return points === count * 100 ? 100 : Math.min(99, Math.round(points / count));
   }
   function barCount(song) {
     const last = song.notes.reduce((t, n) => Math.max(t, n.time), 0);
@@ -120,5 +125,5 @@
     };
     window.addEventListener("focus", refresh);
   }
-  window.Training = { lane, record, review, refresh, open, bind, trend, segment };
+  window.Training = { lane, record, review, refresh, open, bind, trend, segment, accuracyRate };
 })();

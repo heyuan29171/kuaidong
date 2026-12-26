@@ -77,6 +77,7 @@
   const inputs = [new Set(), new Set()];
   let round = 1;
   let loadToken = 0;
+  let session = 0;
   let held = [false, false];      // 当前按键按住状态
   let doubleTimes = {};           // time -> true（双押时刻）
   let barLines = [];              // 每小节辅助下落线
@@ -90,6 +91,10 @@
   function recalcJudgeY() {
     const area = document.querySelector(".play-area");
     judgeYCache = area ? area.clientHeight * JUDGE_LINE_RATIO : 300;
+    pxPerSec = judgeYCache / approach;
+    for (const n of notes) {
+      if (n.dur > 0 && n.el && !n.judged) n.el.style.height = pxPerSec * n.dur + "px";
+    }
   }
   function judgeYpx() { return judgeYCache; }
 
@@ -140,6 +145,7 @@
     if (!song || state === "playing") return;
     const ctx = AudioEngine.ensureCtx();
     if (!ctx) return;
+    session++;
     round = nextRound;
     const p = song.practice;
     if (p) el.stateTip.textContent = "练习 · 第 " + p.first + "–" + p.last + " 小节 · " +
@@ -151,7 +157,6 @@
     offset = songOffset + calMs / 1000;   /* 判定时间轴 = 歌曲偏移 + 玩家校准偏移 */
     approach = (window.SongLib && window.SongLib.Settings) ? (window.SongLib.Settings.noteSpeed || APPROACH) : APPROACH;
     recalcJudgeY();
-    pxPerSec = judgeYpx() / approach;
     notes = song.notes.slice().sort((a, b) => a.time - b.time || a.lane - b.lane).map((n) => ({
       time: n.time, lane: n.lane, midi: n.midi, dur: n.dur || 0,
       el: null, judged: false, result: null, holding: false,
@@ -212,18 +217,25 @@
     precreateAll();
 
     raf = requestAnimationFrame(tick);
+    if (document.hidden) pause();
   }
 
   /* 分批预创建音符与辅助线：每帧最多跑 8ms，首个音符落下前（约 1.3s）完成 */
   function precreateAll() {
     preNoteIdx = 0;
     preLineIdx = 0;
+    const token = session;
     const step = () => {
+      if (session !== token || (state !== "playing" && state !== "paused")) return;
       const t0 = performance.now();
-      while (preNoteIdx < notes.length && performance.now() - t0 < 8) precreateNoteEl(notes[preNoteIdx++]);
+      while (preNoteIdx < notes.length && performance.now() - t0 < 8) {
+        const n = notes[preNoteIdx++];
+        if (!n.el && !n.judged) precreateNoteEl(n);
+      }
       const area = document.querySelector(".play-area");
       while (preLineIdx < barLines.length && performance.now() - t0 < 8) {
         const b = barLines[preLineIdx++];
+        if (b.el) continue;
         const d = document.createElement("div");
         d.className = "beat-line pre";
         area.appendChild(d);
@@ -245,6 +257,7 @@
 
     /* 每小节辅助线下落 */
     for (const b of barLines) {
+      if (b.time > now + approach) break;
       if (!b.el) continue;
       if (b.el.classList.contains("pre") && now >= b.time - approach) b.el.classList.remove("pre");
       const p = Math.max(0, Math.min(1.05, (now - (b.time - approach)) / approach));
@@ -253,6 +266,7 @@
     }
 
     for (const n of notes) {
+      if (n.time > now + approach) break;
       /* 兜底：分批预创建未赶上时同步创建（首个音符前必然已完成，一般不会走到） */
       if (!n.el && !n.judged && now >= n.time - approach) precreateNoteEl(n);
       if (!n.el) continue;
@@ -433,8 +447,14 @@
         start(round + 1);
         return;
       }
-      const total = stats.perfect + stats.good + stats.miss;
-      const rate = total ? Math.round(((stats.perfect + stats.good * 0.8) / total) * 100) : 0;
+      const rate = Training.accuracyRate(stats.score, notes.length);
+      // An early release turns a previously counted hold into a miss.
+      let streak = 0;
+      stats.maxCombo = 0;
+      for (const n of notes) {
+        streak = n.result === "perfect" || n.result === "good" ? streak + 1 : 0;
+        stats.maxCombo = Math.max(stats.maxCombo, streak);
+      }
       el.res.title.textContent = song.title;
       el.res.score.textContent = stats.score;
       el.res.maxcombo.textContent = stats.maxCombo;
@@ -467,9 +487,12 @@
       if (el.res.record) el.res.record.textContent = r.isNew ? "★ 新纪录！" : "";
       if (el.res.save) {
         el.res.save.textContent = "正在保存成绩…";
+        const token = session;
         SongLib.syncToFile().then((ok) => {
+          if (token !== session || state !== "finished") return;
           const sv = document.getElementById("res-save");
-          if (sv) sv.textContent = ok ? "✓ 成绩已保存到本地" : "已存入浏览器缓存（可点曲库「保存到本地文件夹」存到磁盘）";
+          if (sv) sv.textContent = ok ? "✓ 成绩已保存到本地文件夹" :
+            SongLib.storageOK() ? "已存入浏览器。可在曲库导出存档。" : "浏览器存储不可用，请在曲库导出存档。";
         }).catch(() => {});
       }
       // No status or score request during settlement. The player chooses whether to connect.
@@ -571,6 +594,8 @@
   }
 
   function exit() {
+    session++;
+    loadToken++;
     if (state === "playing" || state === "paused" || state === "finished") {
       clearInterval(timer);
       timer = null;
@@ -652,8 +677,8 @@
       if (lane >= 0 && state === "playing") { press(lane, e.code || e.key); e.preventDefault(); }
     },
     handleKeyUp(e) {
-      const lane = Training.lane(e.key);
-      if (lane >= 0) lift(lane, e.code || e.key);
+      // The key label may change while holding Shift or changing layouts.
+      for (const lane of [0, 1]) lift(lane, e.code || e.key);
     },
     finish,
   };

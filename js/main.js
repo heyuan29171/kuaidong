@@ -165,8 +165,9 @@
     ta.style.opacity = "0";
     document.body.appendChild(ta);
     ta.select();
-    try { document.execCommand("copy"); } catch (e2) {}
-    ta.remove();
+    try {
+      if (!document.execCommand("copy")) throw new Error("浏览器未允许复制，请检查剪贴板权限。");
+    } finally { ta.remove(); }
   }
 
   async function playSong(song) {
@@ -225,7 +226,10 @@
 
   /* ---------- 顶栏导航 ---------- */
   document.querySelectorAll(".nav button").forEach((b) => {
-    b.addEventListener("click", () => showView(b.dataset.view));
+    b.addEventListener("click", () => {
+      if (b.dataset.view !== "game") return showView(b.dataset.view);
+      if (!$("view-game").classList.contains("active")) playSong(SongLib.BUILTIN[0]);
+    });
   });
 
   /* ---------- 游戏区按钮 ---------- */
@@ -279,7 +283,9 @@
     $("calib-start").hidden = true;
     $("calib-reset").hidden = false;
     $("calib-apply").hidden = true;
-    calibStatus("跟着节拍按对应轨道下方的键，每 4 拍会有一次重音“咚”（0/" + CALIB_TARGET + "）");
+    calibStatus("跟着节拍点左右轨道，或按对应键（0/" + CALIB_TARGET + "）");
+    $("calib-play").classList.add("measuring");
+    $("calib-play").scrollIntoView?.({ block: "nearest" });
     calib.timer = setInterval(() => {
       const now = AudioEngine.currentTime();
       /* 提前一整拍创建音符，让音符从顶部清晰地下落到判定线 */
@@ -312,13 +318,17 @@
       n.style.transitionDuration = dur + "s";
       n.style.top = calibJudgeY() + "px";
     });
-    calib.tos.push(setTimeout(() => {
+    const cleanup = setTimeout(() => {
+      calib.tos = calib.tos.filter(t => t !== cleanup);
+      calib.notes = calib.notes.filter(note => note !== obj);
+      n.remove();
       if (!obj.judged) {
         obj.judged = true;
         n.classList.add("missed");
         calibStatus("漏了第 " + (k + 1) + " 个，继续跟着节拍敲击");
       }
-    }, dur * 1000 + 260));
+    }, dur * 1000 + 320);
+    calib.tos.push(cleanup);
   }
   function measureCalib(lane) {
     if (!calib.running) return;
@@ -330,13 +340,14 @@
       }
     }
     if (!best) return;
-    best.judged = true;
     const ms = Math.round((now - best.hitAt) * 1000);
-    calibFlash();
     if (Math.abs(ms) > 300) {
       calibStatus("这次偏差太大（" + ms + " ms），请跟着节拍敲击");
       return;
     }
+    best.judged = true;
+    best.el.remove();
+    calibFlash();
     calib.runs.push(ms);
     if (calib.runs.length >= CALIB_TARGET) finishCalib();
     else calibStatus("第 " + calib.runs.length + " 次：<b>" + ms + " ms</b>（" + calibSign(ms) + "）· 平均 <b>" + calibAvg() + " ms</b>");
@@ -344,7 +355,8 @@
   function finishCalib() {
     stopCalib();
     const avg = calibAvg();
-    const sug = -avg;
+    // Game.elapsed subtracts the calibration value. Late taps need a later target.
+    const sug = Math.max(-200, Math.min(200, avg));
     calibStatus("完成！平均偏差 <b>" + avg + " ms</b>（" + calibSign(avg) + "）→ 建议校准值 <b>" + sug + " ms</b>");
     $("calib-reset").hidden = false;
     $("calib-apply").hidden = false;
@@ -352,6 +364,7 @@
   }
   function stopCalib() {
     calib.running = false;
+    $("calib-play").classList.remove("measuring");
     clearInterval(calib.timer);
     calib.timer = null;
     calib.tos.forEach((t) => clearTimeout(t));
@@ -362,6 +375,10 @@
 
   function openCalib() {
     stopCalib();
+    $("calib-start").hidden = false;
+    $("calib-reset").hidden = true;
+    $("calib-apply").hidden = true;
+    calibStatus("点「开始敲击校准」，跟着节拍点左右轨道，或按对应键。");
     $("calib-modal").classList.remove("hidden");
     updateCalibVal();
     updateSpeedVal();
@@ -463,7 +480,8 @@
   }
   $("btn-rank-submit").onclick = async () => {
     const entry = pendingRank;
-    if (!entry || $("btn-rank-submit").disabled) return;
+    if (!entry || $("btn-rank-submit").disabled || Game.currentSong() !== entry.song ||
+        $("result-panel").classList.contains("hidden") || !$("view-game").classList.contains("active")) return;
     $("btn-rank-submit").disabled = true;
     $("btn-rank-submit-cancel").disabled = true;
     const st = $("rank-submit-status");
@@ -477,6 +495,7 @@
       if (!res?.ok) throw new Error("未能提交");
       $("btn-offer-rank").hidden = true;
       st.textContent = "已上榜 · " + entry.playerId;
+      $("review").textContent += "\n上榜代号 " + entry.playerId;
       setTimeout(() => { if (entry === pendingRank) $("rank-submit-modal").classList.add("hidden"); }, 1200);
     } catch (error) {
       if (entry !== pendingRank) return;
@@ -519,7 +538,7 @@
   $("calib-start").addEventListener("click", startCalib);
   $("calib-reset").addEventListener("click", startCalib);
   $("calib-apply").addEventListener("click", () => {
-    SongLib.Settings.setCal(Math.round(-calibAvg()));
+    SongLib.Settings.setCal(calibAvg());
     updateCalibVal();
     calibStatus("已应用建议值，下一次游玩生效（当前 " + SongLib.Settings.calMs + " ms）");
     $("calib-apply").hidden = true;
@@ -530,12 +549,25 @@
     if (lane >= 0) measureCalib(lane);
   });
 
+  $("calib-play").addEventListener("pointerdown", e => {
+    if (!calib.running || e.button !== 0) return;
+    e.preventDefault();
+    const box = e.currentTarget.getBoundingClientRect();
+    measureCalib(e.clientX < box.left + box.width / 2 ? 0 : 1);
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (calib.running && document.hidden) {
+      stopCalib();
+      calibStatus("校准已暂停，回到页面后请点「重测」。");
+    }
+  });
+
   /* ---------- 曲库导入音频 ---------- */
   $("btn-import-audio").addEventListener("click", () => $("audio-file").click());
   $("audio-file").addEventListener("change", (e) => {
     const f = e.target.files[0];
     if (!f) return;
-    Editor.loadAudio(f);
+    Editor.loadAudio(f, true);
     showView("editor");
     e.target.value = "";
   });
@@ -558,6 +590,7 @@
     const reader = new FileReader();
     reader.onload = () => {
       try {
+        if (!confirm("导入会替换存档中对应的成绩、谱面和设置。确认继续？")) return;
         SongLib.restore(reader.result);
         refresh();
         alert("存档已导入");
@@ -597,19 +630,17 @@
     }
     try {
       const h = await window.showDirectoryPicker({ mode: "readwrite" });
-      SongLib.setDirHandle(h);
-      /* 尝试从文件夹里的存档恢复（若文件里有成绩） */
-      let restored = false;
-      const txt = await SongLib.loadFromFile();
-      if (txt) {
-        try { SongLib.restore(txt); restored = true; } catch (e) {}
+      // Keep the old folder linked until the proposed save is readable and accepted.
+      const txt = await SongLib.loadFromFile(h);
+      if (txt !== null) {
+        if (!confirm("文件夹里已有存档。要用它恢复本机记录并关联这个文件夹吗？")) return;
+        SongLib.restore(txt);
+      } else if (!(await SongLib.saveToFile(h))) {
+        throw new Error("未能在文件夹中写入新存档");
       }
-      /* 写入最新存档 */
-      const ok = await SongLib.saveToFile();
+      SongLib.setDirHandle(h);
       refresh();
-      alert(ok
-        ? (restored ? "已恢复成绩并存回文件" : "已关联文件夹，之后成绩会自动保存到其中")
-        : "写入失败");
+      alert(txt !== null ? "已从文件夹恢复存档" : "已关联文件夹，之后成绩会自动保存到其中");
     } catch (e) {
       if (e && e.name === "AbortError") return; /* 用户取消 */
       alert("授权或保存失败：" + (e && e.message ? e.message : e));

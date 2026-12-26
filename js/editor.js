@@ -22,6 +22,7 @@
   let audioBuf = null;
   let audioName = "";
   let audioData = null;     // 源音频 ArrayBuffer（保存到 IDB）
+  let audioRevision = 0;
   let pendingAudioId = null; // 已绑定音频的 id
   let songRef = null;
   let duration = 20;
@@ -129,7 +130,10 @@
   function yToLane(y) { return y < h() / 2 ? 0 : 1; }
   function laneCenterY(lane) { return lane === 0 ? h() * 0.25 : h() * 0.75; }
 
-  function currentBpm() { return parseFloat($("ed-bpm").value) || 120; }
+  function currentBpm() {
+    const bpm = Number($("ed-bpm").value);
+    return Number.isFinite(bpm) && bpm >= 1 && bpm <= 1000 ? bpm : 120;
+  }
   function currentOffset() { return parseFloat($("ed-offset").value) || 0; }
   function snapSec() {
     const v = parseInt($("ed-snap").value, 10);
@@ -140,9 +144,12 @@
 
   /* ---------- 打开与加载 ---------- */
   function open(songObj) {
+    const task = ++audioRevision;
+    if (playTimer || bgmSrc) stopPlay();
     past.length = future.length = 0;
     resetSelection();
     songRef = songObj;
+    $("btn-save").textContent = songObj.source === "custom" ? "另存到曲库" : "保存到曲库";
     $("ed-title").value = songObj.title || "";
     $("ed-bpm").value = songObj.bpm || 120;
     $("ed-offset").value = songObj.offset != null ? songObj.offset : 0.6;
@@ -159,14 +166,20 @@
     /* 若曲库里的歌带 audioId，从 IndexedDB 取回音频 */
     if (pendingAudioId && !audioBuf) {
       SongLib.getAudio(pendingAudioId).then((ab) => {
-        if (!ab) return;
+        if (task !== audioRevision) return;
+        if (!ab) {
+          $("ed-audio-name").textContent = "原音频不在本机，请重新选择 BGM。";
+          return;
+        }
         AudioEngine.decodeFile(ab.slice(0)).then((buf) => {
+          if (task !== audioRevision) return;
           audioBuf = buf;
+          $("ed-audio-name").textContent = "已加载原音频";
         }).catch(() => {});
       }).catch(() => {});
     } else if (songObj && songObj.source === "synth" && !audioBuf) {
       SongLib.ensureBuiltinAudio(songObj).then((buf) => {
-        if (buf) audioBuf = buf;
+        if (task === audioRevision && buf) audioBuf = buf;
       }).catch(() => {});
     }
     computeDuration();
@@ -186,22 +199,29 @@
   }
 
   /* 导入本地音频：新建一首曲子并绑定 BGM */
-  function loadAudio(file) {
+  function loadAudio(file, createChart = false) {
+    const task = ++audioRevision;
     const reader = new FileReader();
+    reader.onerror = () => { if (task === audioRevision) alert("无法读取音频文件"); };
     reader.onload = () => {
+      if (task !== audioRevision) return;
       /* decodeAudioData 会销毁传入的 ArrayBuffer，先复制一份供保存用 */
       const raw = reader.result.slice(0);
       AudioEngine.decodeFile(raw).then((buf) => {
         /* 先建好曲子（open 会重置 audioBuf/audioData），再绑定音频 */
         const base = file.name.replace(/\.[^.]+$/, "");
-        if (!songRef || !songRef.notes || !songRef.notes.length) newSong(base);
+        if (task !== audioRevision) return;
+        stopPlay();
+        if (createChart || !songRef) newSong(base);
+        // Saving a copy must not replace the old chart's audio blob.
+        pendingAudioId = null;
         audioBuf = buf;
         audioData = reader.result;
         audioName = file.name;
         $("ed-title").value = $("ed-title").value || base;
         $("ed-audio-name").textContent = "BGM：" + file.name;
         draw();
-      }).catch((e) => alert("音频解码失败：" + e.message));
+      }).catch((e) => { if (task === audioRevision) alert("音频解码失败：" + e.message); });
     };
     reader.readAsArrayBuffer(file);
   }
@@ -610,16 +630,30 @@
   }
 
   async function save() {
+    if ($("btn-save").disabled) return;
+    if (!$("ed-bpm").value || !$("ed-bpm").checkValidity()) {
+      alert("请填写 40 至 300 之间的 BPM。");
+      return;
+    }
+    if (Math.abs(currentOffset()) > 3600) {
+      alert("谱面偏移不能超过 3600 秒。");
+      return;
+    }
+    const task = audioRevision;
+    const song = buildSong();
     if (audioData) {
       if (!pendingAudioId) pendingAudioId = "a_" + Date.now().toString(36);
+      song.audioId = pendingAudioId;
+      $("btn-save").disabled = true;
       const ok = await SongLib.saveAudio(pendingAudioId, audioData);
+      $("btn-save").disabled = false;
+      if (task !== audioRevision) return;
       if (!ok) {
         pendingAudioId = null;
         alert("BGM 音频保存失败：浏览器本地存储空间不足或不可用。请换个小一点的音频文件重试。");
         return;
       }
     }
-    const song = buildSong();
     SongLib.CustomStore.add(song);
     if (window.Main && Main.refresh) Main.refresh();
     alert("已保存到曲库：" + song.title);

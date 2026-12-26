@@ -1,9 +1,9 @@
 // Only cache the explicit game shell. API traffic, private files and scores bypass the worker.
 const prefix = "kuaidong:" + self.registration.scope + ":";
-const cacheName = prefix + "43";
+const cacheName = prefix + "44";
 const files = [
-  "index.html", "manifest.webmanifest", "css/style.css?v=43",
-  ...["audio", "game", "song", "training", "leaderboard", "editor", "main"].map(name => "js/" + name + ".js?v=43"),
+  "index.html", "manifest.webmanifest", "css/style.css?v=44",
+  ...["audio", "game", "song", "training", "leaderboard", "editor", "main"].map(name => "js/" + name + ".js?v=44"),
   ...["excite", "happy", "idle", "sad"].map(name => "img/lycaon-" + name + ".svg"),
   "img/kd-192.png", "img/kd-512.png",
 ].map(path => new URL(path, self.registration.scope).href);

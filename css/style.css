@@ -526,7 +526,19 @@ main { flex: 1; width: 100%; max-width: 1080px; margin: 0 auto; padding: 24px 28
 .calib-ops { display: flex; justify-content: flex-end; margin-top: 12px; }
 
 /* 敲击校准区 */
-.calib-box { min-width: 420px; }
+.calib-box { width: min(480px, 92vw); }
+.modal-box { max-height: 92vh; max-height: 92dvh; overflow-y: auto; overscroll-behavior: contain; }
+.calib-play.measuring { touch-action: none; cursor: pointer; user-select: none; }
+.calib-play.measuring .calib-lane:active { background: rgba(91,140,255,.1); }
+.calib-box .calib-row, .calib-box .calib-actions, .calib-ops { flex-wrap: wrap; }
+.calib-ops { gap: 8px; }
+.score-row, .editor-meta { flex-wrap: wrap; }
+.score-row .score-name, .song-card .name, .editor-meta > *, .result-panel h2 { overflow-wrap: anywhere; }
+@media (any-pointer: coarse) {
+  .touch-zone { display: block; }
+  .song-card .del { opacity: 1; min-width: 40px; min-height: 40px; top: 0; right: 0; }
+  .song-card .ops .btn { min-height: 40px; }
+}
 .calib-play {
   position: relative; height: 250px; margin: 12px 0;
   background: var(--bg2); border: 1px solid var(--line); border-radius: 10px;
@@ -622,5 +634,20 @@ main { flex: 1; width: 100%; max-width: 1080px; margin: 0 auto; padding: 24px 28
   .result-panel h2 { font-size: 22px; }
   .result-grid { gap: 6px; }
   .result-grid div { padding: 8px 3px; }
-  .modal-box { min-width: min(320px, 92vw); }
+  .modal-box { min-width: min(320px, 92vw); padding: 16px; }
+  .calib-box .calib-row { gap: 6px; margin: 9px 0; }
+  .calib-box .calib-row .btn { padding: 8px 12px; }
+  .score-row .score-val { white-space: normal; }
+  #result-title { max-width: 100%; }
+}
+@media (max-height: 560px) and (orientation: landscape) {
+  body:has(#view-game.active) .topbar { display: none; }
+  body:has(#view-game.active) main { padding: 6px 14px; }
+  .game-head { margin-bottom: 6px; gap: 8px; }
+  .game-head .btn { padding: 6px 10px; }
+  .game-head .song-meta { display: none; }
+  .game-head .game-info { display: none; }
+  .game-head .hud { width: auto; flex: 1; justify-content: space-around; }
+  .play-area { height: max(190px, calc(100dvh - 94px)); }
+  .game-controls { margin-top: 6px; }
 }
