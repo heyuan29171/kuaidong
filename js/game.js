@@ -74,6 +74,9 @@
   let currentRoot = 60;       // 当前 BGM 和弦根音（判定音效/无固定音高音符跟随）
   let lastNoteTime = 0;
   let pxPerSec = 100;
+  const inputs = [new Set(), new Set()];
+  let round = 1;
+  let loadToken = 0;
   let held = [false, false];      // 当前按键按住状态
   let doubleTimes = {};           // time -> true（双押时刻）
   let barLines = [];              // 每小节辅助下落线
@@ -91,40 +94,57 @@
   function judgeYpx() { return judgeYCache; }
 
   function loadSong(songObj) {
+    loadToken++;
     song = songObj;
     audioBuf = song.audioBuf || null;
     el.songTitle.textContent = song.title;
     el.songMeta.textContent =
       (song.artist || "") + " · " + song.bpm + " BPM · " + (song.level || "简单");
-    el.stateTip.textContent = "按 A S D F / J K L ; 敲击到达判定线的音符，即将开始";
+    el.stateTip.textContent = "按轨道上的键或轻触左右半屏，长条请按住。";
   }
 
   /* 加载 BGM 音频（上传曲=原曲音频；内置曲=本地渲染的固定旋律音频）；返回是否成功 */
   async function loadAudio() {
-    audioBuf = null;
-    if (!song) return true;
+    const current = song;
+    const token = loadToken;
     try {
-      if (song.audioId) {
-        const ab = await SongLib.getAudio(song.audioId);
-        if (!ab) { console.warn("BGM 音频缺失：", song.audioId); return false; }
-        audioBuf = await AudioEngine.decodeFile(ab);
-      } else if (song.source === "synth") {
-        audioBuf = await SongLib.ensureBuiltinAudio(song);
-        if (!audioBuf) { console.warn("内置曲 BGM 渲染失败"); return false; }
-      } else {
-        return true; /* 无 BGM 的自定义曲，只保留音符音效 */
+      let buffer = current.audioBuf || null;
+      if (current.audioId) {
+        const ab = await SongLib.getAudio(current.audioId);
+        if (!ab) return false;
+        buffer = await AudioEngine.decodeFile(ab);
+      } else if (current.source === "synth") {
+        // Always render the complete source. Never cache a practice clip as the full song.
+        const source = SongLib.BUILTIN.find(s => s.id === current.id);
+        if (!source) return false;
+        buffer = await SongLib.ensureBuiltinAudio(source);
       }
-      if (state === "playing" && !bgmSrc && audioBuf) {
-        bgmSrc = AudioEngine.playBuffer(audioBuf, AudioEngine.currentTime() + 0.05, false, 0, true);
-      }
-      return !!audioBuf;
-    } catch (e) { console.warn("BGM 加载失败：", e); return false; }
+      if (token !== loadToken) return false;
+      audioBuf = buffer;
+      return !!buffer || (!current.audioId && current.source !== "synth");
+    } catch (e) { console.warn("BGM 加载失败", e); return false; }
   }
 
-  function start() {
-    if (!song) return;
+  function playFrom(when, seconds) {
+    if (!audioBuf) return;
+    const p = song.practice;
+    const speed = p?.speed || 1;
+    const from = (p?.start || 0) + Math.max(0, seconds) * speed;
+    if (from >= audioBuf.duration) return;
+    const at = when + Math.max(0, -seconds);
+    bgmSrc = AudioEngine.playBuffer(audioBuf, at, false, from, true, speed);
+    if (p && bgmSrc) bgmSrc.stop(at + Math.max(0, p.length - Math.max(0, seconds)));
+  }
+
+  function start(nextRound = 1) {
+    if (!song || state === "playing") return;
     const ctx = AudioEngine.ensureCtx();
     if (!ctx) return;
+    round = nextRound;
+    const p = song.practice;
+    if (p) el.stateTip.textContent = "练习 · 第 " + p.first + "–" + p.last + " 小节 · " +
+      p.speed + "× · 第 " + round + "/" + p.loops + " 轮";
+    else el.stateTip.textContent = "按轨道上的键或轻触左右半屏，长条请按住。";
     state = "playing";
     songOffset = song.offset || 0;
     const calMs = (window.SongLib && window.SongLib.Settings) ? window.SongLib.Settings.calMs : 0;
@@ -136,10 +156,11 @@
       time: n.time, lane: n.lane, midi: n.midi, dur: n.dur || 0,
       el: null, judged: false, result: null, holding: false,
     }));
-    lastNoteTime = notes.length ? notes[notes.length - 1].time : 0;
+    lastNoteTime = notes.reduce((end, n) => Math.max(end, n.time + n.dur), p?.length || 0.001);
     baseTime = ctx.currentTime + 0.2;
     beatIndex = 0;
     nextBeatTime = baseTime + songOffset; /* BGM 与鼓点只随歌曲偏移，不被校准影响 */
+    inputs.forEach(keys => keys.clear());
     held = [false, false];
     doubleTimes = {};
 
@@ -169,7 +190,7 @@
     el.notes[0].innerHTML = "";
     el.notes[1].innerHTML = "";
 
-    if (audioBuf) bgmSrc = AudioEngine.playBuffer(audioBuf, baseTime + songOffset, false, 0, true);
+    playFrom(baseTime + songOffset, 0);
 
     const spb = 60 / song.bpm;
     const prog = (song.prog && song.prog.length) ? song.prog : [{ r: 60, t: 4 }, { r: 55, t: 4 }, { r: 57, t: 3 }, { r: 53, t: 4 }];
@@ -269,11 +290,11 @@
     }
 
     if (lastNoteTime > 0) {
-      const pct = Math.min(100, Math.round((now / lastNoteTime) * 100));
+      const pct = Math.max(0, Math.min(100, Math.round((now / lastNoteTime) * 100)));
       el.hudProgress.textContent = pct + "%";
     }
 
-    if (lastNoteTime > 0 && now > lastNoteTime + 1.2) {
+    if (lastNoteTime > 0 && now > lastNoteTime + (song.practice ? 0.22 : 1.2)) {
       finish();
       return;
     }
@@ -311,6 +332,7 @@
     if (!best) return;
     const dt = best.dt;
     const result = Math.abs(dt) <= WINDOW.perfect ? "perfect" : "good";
+    best.n.delta = dt;
     judgeNote(best.n, result);
     AudioEngine.playNote(best.n, AudioEngine.currentTime(), song.volume, currentRoot);
   }
@@ -330,6 +352,12 @@
   }
 
   function judgeNote(n, result) {
+    if (n.holding && result === "miss") {
+      stats[n.result]--;
+      stats.score -= n.result === "perfect" ? 100 : 80;
+      n.holding = false;
+      if (n.el) n.el.classList.remove("hit");
+    }
     n.judged = true;
     n.result = result;
     if (result === "perfect") {
@@ -390,6 +418,7 @@
   }
 
   function finish() {
+    if (state !== "playing") return;
     try {
       state = "finished";
       clearInterval(timer);
@@ -400,6 +429,10 @@
       barLines = [];
       AudioEngine.stopBGM(); bgmSrc = null;
       AudioEngine.silence();
+      if (song.practice && round < song.practice.loops) {
+        start(round + 1);
+        return;
+      }
       const total = stats.perfect + stats.good + stats.miss;
       const rate = total ? Math.round(((stats.perfect + stats.good * 0.8) / total) * 100) : 0;
       el.res.title.textContent = song.title;
@@ -411,8 +444,21 @@
       el.res.rate.textContent = rate + "%";
       el.res.record.textContent = "";
       if (el.res.rks) el.res.rks.textContent = SongLib.rksOf(song.level, rate).toFixed(2);
+      const offer = $("btn-offer-rank");
+      offer.hidden = true;
+      offer.onclick = null;
       el.result.classList.remove("hidden");
       el.stateTip.textContent = "完成！";
+
+      $("review").textContent = Training.review(notes);
+      document.querySelector(".res-rks-line").hidden = !!song.practice;
+      if (song.practice) {
+        el.res.record.textContent = "练习 · 第 " + round + " 轮";
+        el.res.save.textContent = "本次练习不记成绩，不上榜";
+        return;
+      }
+      Training.record(song, rate);
+      $("review").textContent += "\n" + Training.trend(song);
 
       /* 记录最佳成绩（不阻塞结算显示） */
       const r = SongLib.BestStore.update(song.id, {
@@ -426,12 +472,12 @@
           if (sv) sv.textContent = ok ? "✓ 成绩已保存到本地" : "已存入浏览器缓存（可点曲库「保存到本地文件夹」存到磁盘）";
         }).catch(() => {});
       }
-      /* 全局排行榜：异步判断是否进前十，进则弹窗输 ID 上榜 */
-      if (window.Leaderboard) {
-        Leaderboard.maybeSubmit(song, {
-          score: stats.score, rate: rate, perfect: stats.perfect,
-          good: stats.good, miss: stats.miss,
-        });
+      // No status or score request during settlement. The player chooses whether to connect.
+      if (window.Leaderboard?.isConfigured() && SongLib.BUILTIN.includes(song) && stats.score > 0) {
+        const result = {score: stats.score, rate, alias: Leaderboard.newAlias()};
+        const completed = song;
+        offer.hidden = false;
+        offer.onclick = () => window.Main.showRankSubmit(completed, result);
       }
     } catch (e) { /* 任何异常都不影响结算界面显示 */ }
   }
@@ -455,7 +501,7 @@
     const ctx = AudioEngine.ensureCtx();
     if (!ctx) return;
     /* 从暂停处往前回退 3 秒（最多回到开头）继续 */
-    const resumeTime = Math.max(0, pausedAt - 3);
+    const resumeTime = Math.max(-Math.max(songOffset, 0), pausedAt - 3);
     const t0 = AudioEngine.currentTime() + 0.2;
     state = "playing";
     /* 重新对齐时间轴：让 elapsed() 从 resumeTime 继续 */
@@ -463,12 +509,11 @@
     /* 重新播放 BGM，从 resumeTime 对应的音频位置继续 */
     /* 播放前先停掉所有残留 BGM，确保不会与旧音乐叠加 */
     AudioEngine.stopBGM();
-    const bgmOff = Math.max(0, resumeTime - songOffset + offset);
-    if (audioBuf) bgmSrc = AudioEngine.playBuffer(audioBuf, t0 + songOffset, false, bgmOff, true);
+    playFrom(t0, resumeTime + offset - songOffset);
     /* 重建节拍/和弦更新计时器 */
     const spb = 60 / song.bpm;
-    beatIndex = Math.floor(resumeTime / spb);
-    nextBeatTime = t0 + songOffset + beatIndex * spb;
+    beatIndex = Math.max(0, Math.floor(resumeTime / spb));
+    nextBeatTime = baseTime + songOffset + beatIndex * spb;
     timer = setInterval(() => {
       const now = AudioEngine.currentTime();
       const prog = (song.prog && song.prog.length) ? song.prog : [{ r: 60, t: 4 }, { r: 55, t: 4 }, { r: 57, t: 3 }, { r: 53, t: 4 }];
@@ -503,6 +548,7 @@
         b.el = null;
       }
     });
+    inputs.forEach(keys => keys.clear());
     held = [false, false];
     raf = requestAnimationFrame(tick);
     const ov = document.getElementById("pause-overlay");
@@ -546,13 +592,16 @@
     }
   }
 
-  /* 键位：左轨 A S D F，右轨 J K L ;（分号） */
-  function keyToLane(key) {
-    const k = String(key).toLowerCase();
-    if (k === "a" || k === "s" || k === "d" || k === "f") return 0;
-    if (k === "j" || k === "k" || k === "l" || k === ";") return 1;
-    return -1;
+  function press(lane, id) {
+    if (state !== "playing" || inputs[lane].has(id)) return;
+    inputs[lane].add(id);
+    judge(lane);
   }
+  function lift(lane, id) {
+    if (inputs[lane].delete(id) && !inputs[lane].size) release(lane);
+  }
+  window.addEventListener("blur", pause);
+  document.addEventListener("visibilitychange", () => { if (document.hidden) pause(); });
 
   /* 窗口/地址栏变化时重算判定线位置 */
   window.addEventListener("resize", recalcJudgeY);
@@ -571,13 +620,13 @@
     if (!el) return;
     el.addEventListener("pointerdown", (e) => {
       e.preventDefault();
-      if (state === "playing") judge(lane);
+      if (state !== "playing") return;
+      if (el.hasPointerCapture && !el.hasPointerCapture(e.pointerId) && e.isTrusted) el.setPointerCapture(e.pointerId);
+      press(lane, e.pointerId);
     });
-    el.addEventListener("pointerup", (e) => {
-      e.preventDefault();
-      release(lane);
-    });
-    el.addEventListener("pointercancel", () => release(lane));
+    for (const event of ["pointerup", "pointercancel", "lostpointercapture"]) {
+      el.addEventListener(event, e => lift(lane, e.pointerId));
+    }
     /* 打歌区内拦截浏览器手势（滚动/双击与捏合缩放），touch-action:none 的兜底；
        只作用于触摸打歌区，打歌区以外的手势（缩放/滚动）不受影响 */
     el.addEventListener("touchstart", (e) => e.preventDefault(), { passive: false });
@@ -599,12 +648,12 @@
     restart,
     currentSong() { return song; },
     handleKey(e) {
-      const lane = keyToLane(e.key);
-      if (lane >= 0 && state === "playing") { judge(lane); e.preventDefault(); }
+      const lane = Training.lane(e.key);
+      if (lane >= 0 && state === "playing") { press(lane, e.code || e.key); e.preventDefault(); }
     },
     handleKeyUp(e) {
-      const lane = keyToLane(e.key);
-      if (lane >= 0) release(lane);
+      const lane = Training.lane(e.key);
+      if (lane >= 0) lift(lane, e.code || e.key);
     },
     finish,
   };

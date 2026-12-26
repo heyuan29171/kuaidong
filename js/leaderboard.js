@@ -1,95 +1,44 @@
-/* =========================================================
- * 全局排行榜（leaderboard.js）
- * 读写走自托管后端（本机 Node + cpolar 内网穿透），
- * 数据存于你电脑本地磁盘，无需任何 token / 密钥。
- * 注意：cpolar 免费版重启后域名会变，变了改这里即可。
- * ========================================================= */
 (function () {
-  "use strict";
-
-  const API_BASE = "https://1135bfad.r38.cpolar.top/api/leaderboard";
-
-  /* 读取某首歌的前十 */
-  async function fetchTop(songId) {
+  'use strict';
+  // Public HTTPS route only. Never embed credentials.
+  const API_BASE = 'https://goagent-d1gfuf0o4ef5570bc-1541799413.ap-shanghai.app.tcloudbase.com/kd-ranking';
+  const songs = new Set('twinkle cloud star rain storm blaze shadow'.split(' '));
+  const isConfigured = () => /^https:\/\/[^/?#@]+(?:\/[^?#]*)?$/.test(API_BASE);
+  const newAlias = () => 'KD'+crypto.getRandomValues(new Uint32Array(1))[0].toString(16).padStart(8,'0');
+  async function request(query, data) {
+    if (!isConfigured()) throw new Error('排行榜未配置');
+    const controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),5000);
     try {
-      const res = await fetch(API_BASE + "?song=" + encodeURIComponent(songId), { cache: "no-store" });
-      if (!res.ok) return [];
-      const j = await res.json();
-      return j && j.code === 0 && Array.isArray(j.scores) ? j.scores : [];
-    } catch (e) { return []; }
-  }
-
-  /* 读取排行榜启用状态 */
-  async function fetchStatus() {
-    try {
-      const res = await fetch(API_BASE + "/status", { cache: "no-store" });
-      if (!res.ok) return { enabled: null };
-      const j = await res.json();
-      return { enabled: j && j.code === 0 ? !!j.enabled : null };
-    } catch (e) { return { enabled: null }; }
-  }
-
-  /* 站长切换排行榜启用状态（需管理口令，口令只存后端，前端不保留） */
-  async function toggleAdmin(key, enabled) {
-    try {
-      const res = await fetch(API_BASE + "/admin", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ key: key, enabled: enabled }),
+      const res=await fetch(API_BASE+query, {
+        cache:'no-store', credentials:'omit', redirect:'error', referrerPolicy:'no-referrer',
+        signal:controller.signal,
+        ...(data ? {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)} : {})
       });
-      let j = null;
-      try { j = await res.json(); } catch (e) {}
-      if (j && j.code === 0) return { ok: true, enabled: !!j.enabled };
-      return { ok: false, reason: (j && j.reason) || "network" };
-    } catch (e) {
-      return { ok: false, reason: "network" };
-    }
-  }
-
-  /* 提交一条成绩（云函数负责进前十校验与写入） */
-  async function submit(entry) {
-    try {
-      const res = await fetch(API_BASE, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          songId: entry.songId,
-          playerId: entry.playerId,
-          score: entry.score,
-          rate: entry.rate,
-        }),
-      });
-      let j = null;
-      try { j = await res.json(); } catch (e) {}
-      if (j && j.code === 0) return { ok: true, top: null };
-      return { ok: false, status: res.status, reason: (j && j.reason) || "network" };
-    } catch (e) {
-      return { ok: false, reason: "network" };
-    }
-  }
-
-  /* 结算后调用：是否进前十，进则弹窗让玩家输 ID 上榜（仅内置曲目参与排行榜，自制的歌不上榜；
-     排行榜不在线（后端不可达或已被站长暂停）时也不弹窗） */
-  async function maybeSubmit(song, result) {
-    if (!song || !result || result.score <= 0) return;
-    if (song.source !== "synth") return;
-    try {
-      const st = await fetchStatus();
-      if (st.enabled !== true) return;
-      const top = await fetchTop(song.id);
-      const threshold = top.length < 10 ? 0 : top[top.length - 1].score;
-      if (top.length < 10 || result.score >= threshold) {
-        if (window.Main && window.Main.showRankSubmit) window.Main.showRankSubmit(song, result);
+      const body=await res.json();
+      if (!res.ok || body.code!==0) {
+        const message = body.reason==='outside_top' ? '未进入前十' :
+          body.reason==='paused' ? '排行榜已暂停' : '排行榜暂不可用';
+        throw Object.assign(new Error(message), {reason:body.reason});
       }
-    } catch (e) {}
+      return body;
+    } finally { clearTimeout(timeout); }
   }
-
-  window.Leaderboard = {
-    fetchTop: fetchTop,
-    fetchStatus: fetchStatus,
-    toggleAdmin: toggleAdmin,
-    submit: submit,
-    maybeSubmit: maybeSubmit,
-    isConfigured: function () { return true; },
-  };
+  async function fetchTop(id) {
+    if (!songs.has(id)) return [];
+    const {scores}=await request('?song='+id);
+    if (!Array.isArray(scores) || !scores.every(r => r && typeof r.playerId==='string' &&
+        /^KD[a-f0-9]{8}$/.test(r.playerId) && Number.isSafeInteger(r.score) &&
+        r.score>0 && Number.isInteger(r.rate) && r.rate>=0 && r.rate<=100)) {
+      throw new Error('榜单格式异常');
+    }
+    return scores.slice(0,10).map(({playerId,score,rate})=>({playerId,score,rate}));
+  }
+  async function submit({songId,playerId,score,rate}) {
+    if (!songs.has(songId) || typeof playerId!=='string' || !/^KD[a-f0-9]{8}$/.test(playerId)
+        || !Number.isSafeInteger(score) || !Number.isInteger(rate)) return {ok:false,reason:'无效成绩'};
+    await request('',{songId,playerId,score,rate});
+    return {ok:true};
+  }
+  window.Leaderboard={fetchTop,submit,newAlias,isConfigured};
 })();

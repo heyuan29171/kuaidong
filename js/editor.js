@@ -46,6 +46,57 @@
   let downPos = null;      // mousedown 坐标（用于区分点击/拖动）
   let downNote = null;
 
+  // History is per chart. Keep audio buffers out of undo snapshots.
+  const past = [], future = [], batch = new Set();
+  let dragStart = null;
+  function snapshot() {
+    return { bpm: $("ed-bpm").value, notes: notes.map(n => ({ ...n })) };
+  }
+  function controls() {
+    $("undo").disabled = !past.length;
+    $("redo").disabled = !future.length;
+    $("remove-selected").disabled = !batch.size && !selected;
+    $("remove-selected").textContent = batch.size ? "删除选中 (" + batch.size + ")" : "删除选中";
+  }
+  function resetSelection() {
+    batch.clear();
+    selected = null;
+    dragNote = dragDur = dragStart = downPos = downNote = null;
+    controls();
+  }
+  function checkpoint(before = snapshot()) {
+    past.push(before);
+    if (past.length > 60) past.shift();
+    future.length = 0;
+    controls();
+  }
+  function restore(from, to) {
+    if (!from.length || dragStart) return;
+    stopPlay();
+    to.push(snapshot());
+    const entry = from.pop();
+    notes = entry.notes;
+    $("ed-bpm").value = entry.bpm;
+    resetSelection();
+    computeDuration(); clampView(); renderMeta(); draw();
+  }
+  function finishDrag() {
+    if (dragStart && JSON.stringify(dragStart.notes) !== JSON.stringify(notes)) checkpoint(dragStart);
+    dragStart = null;
+  }
+  function removeSelection() {
+    if (!batch.size && !selected) return;
+    checkpoint();
+    notes = notes.filter(n => !batch.has(n) && n !== selected);
+    resetSelection(); computeDuration(); renderMeta(); draw();
+  }
+  $("undo").onclick = () => restore(past, future);
+  $("redo").onclick = () => restore(future, past);
+  $("select-all").onclick = () => {
+    resetSelection(); notes.forEach(n => batch.add(n)); controls(); draw();
+  };
+  $("remove-selected").onclick = removeSelection;
+
   const NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
   function midiToName(m) { return NOTE_NAMES[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1); }
   const PENTA = [60, 62, 64, 67, 69, 72, 74, 76, 79, 81];
@@ -89,6 +140,8 @@
 
   /* ---------- 打开与加载 ---------- */
   function open(songObj) {
+    past.length = future.length = 0;
+    resetSelection();
     songRef = songObj;
     $("ed-title").value = songObj.title || "";
     $("ed-bpm").value = songObj.bpm || 120;
@@ -260,7 +313,7 @@
       }
 
       /* 选中高亮 */
-      if (n === selected) {
+      if (n === selected || batch.has(n)) {
         ctx2d.strokeStyle = "#ffd166";
         ctx2d.lineWidth = 2.5;
         ctx2d.beginPath();
@@ -331,6 +384,7 @@
     const snap = snapSec();
     const t2 = snap > 0 ? Math.round(t / snap) * snap : t;
     if (notes.some((n) => n.lane === lane && Math.abs(n.time - t2) < 0.02)) return;
+    checkpoint();
     const spb = 60 / currentBpm();
     notes.push({
       time: +t2.toFixed(3),
@@ -345,6 +399,7 @@
   }
 
   function removeNote(n) {
+    checkpoint(); resetSelection();
     notes = notes.filter((x) => x !== n);
     computeDuration();
     renderMeta();
@@ -360,6 +415,14 @@
     }
     const p = canvasPos(e);
     const hit = hitNote(p.x, p.y);
+    if ((e.ctrlKey || e.metaKey) && hit) {
+      if (selected) batch.add(selected);
+      selected = null;
+      if (batch.has(hit.note)) batch.delete(hit.note); else batch.add(hit.note);
+      controls(); draw(); return;
+    }
+    resetSelection();
+    if (hit) dragStart = snapshot();
     downPos = p;
     downNote = hit ? hit.note : null;
     if (hit && hit.part === "tail") {
@@ -410,11 +473,12 @@
   });
 
   window.addEventListener("mouseup", (e) => {
+    finishDrag();
     /* 点击（无拖动）音符 = 选中 */
     const p = canvasPos(e);
     const moved = downPos ? Math.hypot(p.x - downPos.x, p.y - downPos.y) : 99;
     if (downPos && downNote && !dragDur && moved < 5) {
-      selected = downNote;
+      selected = downNote; controls();
       draw();
     } else if (downPos && !downNote && !dragDur && moved < 5) {
       selected = null;
@@ -436,6 +500,8 @@
     const t = e.touches[0];
     const p = canvasPos({ clientX: t.clientX, clientY: t.clientY });
     const hit = hitNote(p.x, p.y);
+    resetSelection();
+    if (hit) { dragStart = snapshot(); selected = hit.note; controls(); }
     if (hit && hit.part === "tail") dragDur = hit.note;
     else if (hit) dragNote = hit.note;
     else if (!playTimer) addNote(xToTime(p.x), yToLane(p.y), false);
@@ -460,7 +526,9 @@
     computeDuration();
     draw();
   }, { passive: false });
-  canvas.addEventListener("touchend", () => { dragNote = null; dragDur = null; });
+  for (const name of ["touchend", "touchcancel"]) {
+    canvas.addEventListener(name, () => { finishDrag(); dragNote = null; dragDur = null; draw(); });
+  }
 
   /* ---------- 播放 / 试听 ---------- */
   function playToggle() {
@@ -570,6 +638,7 @@
 
   function clear() {
     if (!confirm("确认清空当前谱面？")) return;
+    checkpoint(); resetSelection();
     notes = [];
     computeDuration();
     renderMeta();
@@ -581,11 +650,32 @@
     const ed = $("view-editor");
     if (!ed || !ed.classList.contains("active")) return;
     if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "SELECT")) return;
+    const key = e.key.toLowerCase();
+    if (e.ctrlKey || e.metaKey) {
+      if (key === "z" || key === "y") {
+        e.preventDefault();
+        if (key === "y" || e.shiftKey) restore(future, past); else restore(past, future);
+      } else if (key === "a") {
+        e.preventDefault(); $("select-all").click();
+      }
+      return;
+    }
+    if (key === "delete" || key === "backspace") {
+      e.preventDefault(); removeSelection(); return;
+    }
+    if (key === "escape") { resetSelection(); draw(); return; }
+    if (batch.size && ["ArrowUp", "ArrowDown"].includes(e.key)) {
+      checkpoint();
+      for (const n of batch) n.midi = Math.max(0, Math.min(127, (n.midi ?? 72) + (e.key === "ArrowUp" ? 1 : -1)));
+      e.preventDefault(); draw(); return;
+    }
     if (!selected) return;
     if (e.key === "ArrowUp") {
+      checkpoint();
       selected.midi = Math.min(127, (selected.midi == null ? 72 : selected.midi) + 1);
       renderMeta(); draw(); e.preventDefault();
     } else if (e.key === "ArrowDown") {
+      checkpoint();
       selected.midi = Math.max(0, (selected.midi == null ? 72 : selected.midi) - 1);
       renderMeta(); draw(); e.preventDefault();
     } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
@@ -811,6 +901,7 @@
 
   /* 自动生成谱面：根据 BGM 能量段落变化密度，加入双押/长条，音调跟随 BGM */
   function autoGen() {
+    checkpoint(); resetSelection();
     const diff = $("ed-gen-diff") ? $("ed-gen-diff").value : "normal";
     const cfg = { easy: { name: "简单" }, normal: { name: "普通" }, hard: { name: "困难" } }[diff] || { name: "普通" };
     /* 有音频时先自动检测 BPM 并写入谱面，后续网格/对齐全部跟随 */

@@ -10,7 +10,9 @@
   /* ---------- 视图切换 ---------- */
   const views = ["menu", "game", "editor", "tutorial"];
 
+  let launch = 0;
   function showView(name) {
+    if (name !== "game") launch++;
     /* 进入打歌视图时先把页面滚回顶部，确保打歌区对准视口（不强制全屏，不锁手势） */
     if (name === "game") {
       try { window.scrollTo(0, 0); document.documentElement.scrollTop = 0; document.body.scrollTop = 0; } catch (e) {}
@@ -25,6 +27,7 @@
       b.classList.toggle("active", b.dataset.view === name);
     });
     if (name === "menu") refresh();
+    if (name === "editor") Editor.redraw();
   }
 
   /* ---------- 曲库 ---------- */
@@ -48,41 +51,9 @@
     el.textContent = "RKS " + SongLib.totalRks().toFixed(2);
   }
 
-  /* 排行榜启用状态（站长可通过按钮输入口令切换） */
-  let rankStatus = null;
-  async function updateRankStatus() {
-    const el = $("rank-status");
-    if (!el) return;
-    const st = await Leaderboard.fetchStatus();
-    rankStatus = st;
-    el.className = "rank-status " + (st.enabled === true ? "on" : st.enabled === false ? "off" : "unknown");
-    el.textContent = "排行榜：" + (st.enabled === true ? "已启用" : st.enabled === false ? "已暂停" : "未知");
+  function updateRankStatus() {
+    $("rank-status").textContent = Leaderboard.isConfigured() ? "排行榜：按需联网" : "排行榜：未配置";
   }
-  function openRankAdmin() {
-    const st = rankStatus;
-    $("rank-admin-status").textContent = "当前状态：" + (st && st.enabled === true ? "已启用" : st && st.enabled === false ? "已暂停" : "未知");
-    $("rank-admin-key").value = "";
-    $("rank-admin-msg").textContent = "输入管理口令即可启用或暂停（口令只保存在你电脑上，不暴露给玩家）";
-    $("rank-admin-modal").classList.remove("hidden");
-  }
-  async function setRankEnabled(enabled) {
-    const key = $("rank-admin-key").value.trim();
-    const msg = $("rank-admin-msg");
-    if (!key) { msg.textContent = "请先输入管理员口令"; return; }
-    msg.textContent = "正在操作…";
-    const res = await Leaderboard.toggleAdmin(key, enabled);
-    if (res.ok) {
-      msg.textContent = "✓ 排行榜已" + (res.enabled ? "启用" : "暂停");
-      rankStatus = { enabled: res.enabled };
-      updateRankStatus();
-    } else {
-      msg.textContent = "操作失败：" + ((res && res.reason) || "网络错误") + "（口令错误或未授权）";
-    }
-  }
-  $("rank-status").addEventListener("click", openRankAdmin);
-  $("btn-rank-admin-on").addEventListener("click", () => setRankEnabled(true));
-  $("btn-rank-admin-off").addEventListener("click", () => setRankEnabled(false));
-  $("btn-rank-admin-close").addEventListener("click", () => $("rank-admin-modal").classList.add("hidden"));
 
   /* 曲库排序 */
   const SORT_KEY = "kd_sort";
@@ -112,6 +83,7 @@
     const list = $("song-list");
     const songs = sortSongs(SongLib.getAllSongs());
     list.innerHTML = "";
+    Training.refresh();
     updateStorageStatus();
     updateRks();
     updateRankStatus();
@@ -138,15 +110,17 @@
         " · " + esc(s.level || "简单") +
         (s.audioId ? " · <span class='bgm-yes'>有 BGM</span>" : (s.source === "synth" ? " · 内置 BGM" : " · <span class='bgm-no'>无 BGM</span>")) +
         "</div>" +
-        bestTxt +
+        bestTxt + '<div class="trend">' + esc(Training.trend(s)) + '</div>' +
         '<div class="ops">' +
         '<button class="btn primary" data-act="play">游玩</button>' +
+        '<button class="btn" data-act="practice">练习</button>' +
         (isCustom ? "" : '<button class="btn" data-act="rank">排行榜</button>') +
         (isCustom ? '<button class="btn" data-act="edit">编辑谱面</button>' +
           '<button class="btn" data-act="share">分享</button>' : "") +
         "</div>" +
         (isCustom ? '<button class="del" data-act="del" title="删除">×</button>' : "");
       card.querySelector('[data-act="play"]').addEventListener("click", () => playSong(s));
+      card.querySelector('[data-act="practice"]').onclick = () => Training.open(s);
       const rankBtn = card.querySelector('[data-act="rank"]');
       if (rankBtn) rankBtn.addEventListener("click", () => openRank(s));
       const editBtn = card.querySelector('[data-act="edit"]');
@@ -196,6 +170,11 @@
   }
 
   async function playSong(song) {
+    if (!song.notes?.length || !(song.bpm > 0 && Number.isFinite(+song.bpm))) {
+      alert("请先在编辑器中添加音符并设置有效的 BPM。");
+      return;
+    }
+    const token = ++launch;
     Game.loadSong(song);
     showView("game");
     /* 预热音频 + 预加载角色图，避免进谱面卡顿 */
@@ -203,14 +182,15 @@
     const st = document.getElementById("bgm-status");
     if (st) st.textContent = "BGM 加载中…";
     const ok = await Game.loadAudio();
+    if (token !== launch) return;
     if (!ok) {
       if (st) st.textContent = "BGM 加载失败（音频缺失或渲染失败）";
       alert("BGM 音频加载失败：谱面绑定的音频不存在或已损坏。请删除后重新导入音频再保存。");
-      setTimeout(() => { showView("library"); }, 1200);
+      showView("menu");
       return;
     }
     if (st) st.textContent = song.audioId || song.source === "synth" ? "BGM 就绪" : "";
-    setTimeout(() => Game.start(), 400);
+    setTimeout(() => { if (launch === token) Game.start(); }, 400);
   }
 
   function editSong(song) {
@@ -218,13 +198,13 @@
       alert("内置曲目谱面为固定内容，不可编辑。只能编辑自定义曲目。");
       return;
     }
-    Editor.open(song);
     showView("editor");
+    Editor.open(song);
   }
 
   /* ---------- 键盘 ---------- */
   window.addEventListener("keydown", (e) => {
-    if (e.repeat) return;
+    if (e.repeat || e.target.matches?.("input, select, textarea")) return;
     const active = document.querySelector(".view.active");
     if (!active) return;
     if (active.id === "view-game") {
@@ -299,7 +279,7 @@
     $("calib-start").hidden = true;
     $("calib-reset").hidden = false;
     $("calib-apply").hidden = true;
-    calibStatus("跟着节拍敲击 —— 音符在左轨按 <b>A S D F</b>，右轨按 <b>J K L ;</b>；每 4 拍会有一次重音“咚”（0/" + CALIB_TARGET + "）");
+    calibStatus("跟着节拍按对应轨道下方的键，每 4 拍会有一次重音“咚”（0/" + CALIB_TARGET + "）");
     calib.timer = setInterval(() => {
       const now = AudioEngine.currentTime();
       /* 提前一整拍创建音符，让音符从顶部清晰地下落到判定线 */
@@ -432,71 +412,92 @@
   $("btn-scores-close").addEventListener("click", () => $("scores-modal").classList.add("hidden"));
 
   /* ---------- 全局排行榜 ---------- */
-  async function openRank(song) {
-    $("rank-title").textContent = "排行榜 · " + (song.title || "");
+  let lookup = 0;
+  function openRank(song) {
+    if (!SongLib.BUILTIN.includes(song)) return;
+    const token = ++lookup;
+    $("rank-title").textContent = "排行榜 · " + song.title + " (" + song.id + ")";
     const box = $("rank-list");
-    box.innerHTML = '<p class="sub">加载中…</p>';
+    const button = $("btn-rank-fetch");
+    button.disabled = !Leaderboard.isConfigured();
+    box.textContent = button.disabled ? "排行榜未配置" : "";
     $("rank-modal").classList.remove("hidden");
-    try {
-      const st = await Leaderboard.fetchStatus();
-      if (st.enabled === false) {
-        box.innerHTML = '<p class="sub">排行榜目前处于暂停状态，暂不开放</p>';
-        return;
+    button.onclick = async () => {
+      if (button.disabled || lookup !== token) return;
+      button.disabled = true;
+      box.textContent = "加载中…";
+      try {
+        const top = await Leaderboard.fetchTop(song.id);
+        if (lookup !== token) return;
+        box.replaceChildren();
+        if (!top.length) box.textContent = "暂时还没有上榜成绩。";
+        top.forEach((row, i) => {
+          const item = document.createElement("div");
+          item.className = "score-row";
+          item.textContent = (i+1) + " · " + row.playerId + " · " + row.score + " 分 · " + row.rate + "%";
+          box.appendChild(item);
+        });
+      } catch (e) {
+        if (lookup === token) box.textContent = e?.reason === "paused" ? "排行榜已暂停" : "榜单读取失败，请稍后重试。";
+      } finally {
+        if (lookup === token) button.disabled = false;
       }
-      const top = await Leaderboard.fetchTop(song.id);
-      box.innerHTML = "";
-      if (!top.length) {
-        box.innerHTML = '<p class="sub">还没有人上榜，快去拿第一吧</p>';
-        return;
-      }
-      const medals = ["🥇", "🥈", "🥉"];
-      for (let i = 0; i < top.length; i++) {
-        const r = top[i];
-        const d = document.createElement("div");
-        d.className = "score-row";
-        d.innerHTML = '<div class="score-name">' + (medals[i] || (i + 1)) + " " + esc(r.playerId || "匿名") + "</div>" +
-          '<div class="score-val">' + r.score + " 分 · 达成 " + (r.rate != null ? r.rate + "%" : "—") + "</div>" +
-          '<div class="score-date">' + (r.date ? String(r.date).slice(0, 10) : "") + "</div>";
-        box.appendChild(d);
-      }
-    } catch (e) {
-      box.innerHTML = '<p class="sub">加载失败：' + esc(e && e.message ? e.message : e) + "</p>";
-    }
+    };
   }
-  $("btn-rank-close").addEventListener("click", () => $("rank-modal").classList.add("hidden"));
+  $("btn-rank-close").onclick = () => {
+    lookup++;
+    $("rank-modal").classList.add("hidden");
+  };
 
-  /* 打完进前十 → 弹窗让玩家输 ID 上榜（由 Leaderboard.maybeSubmit 调用） */
   let pendingRank = null;
   function showRankSubmit(song, result) {
-    pendingRank = { song: song, result: result };
-    $("rank-submit-id").value = "";
-    $("rank-submit-status").textContent = "你的分数 " + result.score + "，将公开上榜到《" + song.title + "》";
+    if (!SongLib.BUILTIN.includes(song) || Game.currentSong() !== song ||
+        $("result-panel").classList.contains("hidden") || !$("view-game").classList.contains("active")) return;
+    pendingRank = { song, result, playerId: result.alias };
+    $("btn-rank-submit-cancel").disabled = false;
+    $("btn-rank-submit-cancel").textContent = "取消";
+    $("btn-rank-submit").disabled = false;
+    $("rank-submit-status").textContent = result.alias + " · " + result.score + " 分 · " +
+      result.rate + "% · " + song.title + " (" + song.id + ")";
     $("rank-submit-modal").classList.remove("hidden");
   }
-  $("btn-rank-submit").addEventListener("click", async () => {
-    const pid = $("rank-submit-id").value.trim();
+  $("btn-rank-submit").onclick = async () => {
+    const entry = pendingRank;
+    if (!entry || $("btn-rank-submit").disabled) return;
+    $("btn-rank-submit").disabled = true;
+    $("btn-rank-submit-cancel").disabled = true;
     const st = $("rank-submit-status");
-    if (!pendingRank) return;
-    if (!pid) { st.textContent = "请先输入 ID"; return; }
     st.textContent = "正在提交…";
     try {
       const res = await Leaderboard.submit({
-        songId: pendingRank.song.id,
-        playerId: pid,
-        score: pendingRank.result.score,
-        rate: pendingRank.result.rate,
+        songId: entry.song.id, playerId: entry.playerId,
+        score: entry.result.score, rate: entry.result.rate,
       });
-      if (res && res.ok) {
-        st.textContent = "✓ 已上榜！";
-        setTimeout(() => $("rank-submit-modal").classList.add("hidden"), 1200);
+      if (entry !== pendingRank) return;
+      if (!res?.ok) throw new Error("未能提交");
+      $("btn-offer-rank").hidden = true;
+      st.textContent = "已上榜 · " + entry.playerId;
+      setTimeout(() => { if (entry === pendingRank) $("rank-submit-modal").classList.add("hidden"); }, 1200);
+    } catch (error) {
+      if (entry !== pendingRank) return;
+      if (error?.reason === "outside_top") {
+        $("btn-offer-rank").hidden = true;
+        st.textContent = "本次成绩未进入前十。";
       } else {
-        st.textContent = "提交失败（" + ((res && (res.reason || res.status)) || "网络错误") + "），请稍后再试";
+        st.textContent = error?.reason === "paused" ? "排行榜已暂停" : "提交结果未知，请先查榜核对代号 " + entry.playerId;
+        $("btn-rank-submit").disabled = false;
       }
-    } catch (e) {
-      st.textContent = "提交失败：" + (e && e.message ? e.message : e);
+    } finally {
+      if (entry === pendingRank) {
+        $("btn-rank-submit-cancel").disabled = false;
+        $("btn-rank-submit-cancel").textContent = "关闭";
+      }
     }
-  });
-  $("btn-rank-submit-cancel").addEventListener("click", () => $("rank-submit-modal").classList.add("hidden"));
+  };
+  $("btn-rank-submit-cancel").onclick = () => {
+    pendingRank = null;
+    $("rank-submit-modal").classList.add("hidden");
+  };
 
   $("calib-close").addEventListener("click", () => { stopCalib(); $("calib-modal").classList.add("hidden"); });
   $("calib-plus").addEventListener("click", () => {
@@ -525,8 +526,7 @@
   });
   window.addEventListener("keydown", (e) => {
     if (!calib.running || e.repeat) return;
-    const lane = ["KeyA", "KeyS", "KeyD", "KeyF"].includes(e.code) ? 0
-      : (["KeyJ", "KeyK", "KeyL", "Semicolon"].includes(e.code) ? 1 : -1);
+    const lane = Training.lane(e.key);
     if (lane >= 0) measureCalib(lane);
   });
 
@@ -653,6 +653,10 @@
     if (window.SongLib && SongLib.preRenderBuiltin) SongLib.preRenderBuiltin();
   }, { once: true });
 
+  Training.bind(playSong);
+  if ("serviceWorker" in navigator && ["https:", "http:"].includes(location.protocol)) {
+    navigator.serviceWorker.register("./sw.js").catch(error => console.warn("离线缓存不可用", error));
+  }
   window.Main = { refresh, showView, showRankSubmit };
 
   /* 曲库排序下拉 */

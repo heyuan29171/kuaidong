@@ -1,0 +1,22 @@
+{
+  "name": "快动 · 双轨下落音乐游戏",
+  "short_name": "快动",
+  "lang": "zh-CN",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "theme_color": "#0b0e1a",
+  "background_color": "#0b0e1a",
+  "icons": [
+    {
+      "src": "img/kd-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "img/kd-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

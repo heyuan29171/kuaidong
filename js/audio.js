@@ -124,12 +124,13 @@
   }
 
   /* 播放 AudioBuffer（作为 BGM），返回 AudioBufferSourceNode；track=true 时纳入统一管理，stopBGM() 可一次全部停止 */
-  function playBuffer(buf, when, loop, offset, track) {
+  function playBuffer(buf, when, loop, offset, track, speed = 1) {
     const c = ensureCtx();
     if (!c) return null;
     const src = c.createBufferSource();
     src.buffer = buf;
     src.loop = !!loop;
+    src.playbackRate.value = speed;
     const g = c.createGain();
     g.gain.value = 0.7;
     src.connect(g);
