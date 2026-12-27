@@ -22,13 +22,16 @@
   let audioBuf = null;
   let audioName = "";
   let audioData = null;     // 源音频 ArrayBuffer（保存到 IDB）
-  let audioRevision = 0;
+  let audioRevision = 0, audioSerial = 0;
+  // A failed file selection must not cancel a still-loading original BGM.
+  let bindingRevision = 0;
   let pendingAudioId = null; // 已绑定音频的 id
   let songRef = null;
   let duration = 20;
   /* 视口：缩放（px/秒）与横向滑动（viewStart 秒） */
   let viewStart = 0;
   let pxPerSec = 60;
+  let pendingFit = false;
 
   /* ---- 播放状态 ---- */
   let playTimer = null;
@@ -39,17 +42,13 @@
   let edRoot = 60;   // 试听时当前和弦根音（无固定音高音符跟随）
 
   /* ---- 拖拽状态 ---- */
-  let dragNote = null;     // 移动音符
-  let dragDur = null;      // 调整长按时长
-  let dragId = null;
+  // Keep a drag preview separate from the sorted chart until release.
+  let gesture = null;
   let hoverSnap = null;    // 吸附参考线（秒）
   let selected = null;     // 选中音符（键盘调音高）
-  let downPos = null;      // mousedown 坐标（用于区分点击/拖动）
-  let downNote = null;
 
   // History is per chart. Keep audio buffers out of undo snapshots.
   const past = [], future = [], batch = new Set();
-  let dragStart = null;
   function snapshot() {
     return { bpm: $("ed-bpm").value, notes: notes.map(n => ({ ...n })) };
   }
@@ -62,17 +61,17 @@
   function resetSelection() {
     batch.clear();
     selected = null;
-    dragNote = dragDur = dragStart = downPos = downNote = null;
+    gesture = hoverSnap = null;
     controls();
   }
-  function checkpoint(before = snapshot()) {
-    past.push(before);
+  function checkpoint() {
+    past.push(snapshot());
     if (past.length > 60) past.shift();
     future.length = 0;
     controls();
   }
   function restore(from, to) {
-    if (!from.length || dragStart) return;
+    if (!from.length || gesture) return;
     stopPlay();
     to.push(snapshot());
     const entry = from.pop();
@@ -80,10 +79,6 @@
     $("ed-bpm").value = entry.bpm;
     resetSelection();
     computeDuration(); clampView(); renderMeta(); draw();
-  }
-  function finishDrag() {
-    if (dragStart && JSON.stringify(dragStart.notes) !== JSON.stringify(notes)) checkpoint(dragStart);
-    dragStart = null;
   }
   function removeSelection() {
     if (!batch.size && !selected) return;
@@ -114,10 +109,20 @@
   function viewDur() {
     return (w() - START_X - PAD_R) / pxPerSec;
   }
+  const byTime = (a, b) => a.time - b.time || a.lane - b.lane;
+  function firstAt(time) {
+    let lo = 0, hi = notes.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (notes[mid].time < time) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+  function zoomScale(value) { return Math.max(8, Math.min(500, value)); }
   /* 缩放/滑动：把整个谱面适配到画布（初始视图） */
   function fitView() {
-    pxPerSec = (w() - START_X - PAD_R) / Math.max(0.5, duration);
-    pxPerSec = Math.max(8, Math.min(500, pxPerSec));
+    pendingFit = true;
     viewStart = 0;
     draw();
   }
@@ -144,7 +149,9 @@
 
   /* ---------- 打开与加载 ---------- */
   function open(songObj) {
-    const task = ++audioRevision;
+    ++audioRevision;
+    const task = ++bindingRevision;
+    $("btn-save").disabled = false;
     if (playTimer || bgmSrc) stopPlay();
     past.length = future.length = 0;
     resetSelection();
@@ -157,7 +164,7 @@
       time: +n.time, lane: n.lane,
       midi: n.midi != null ? n.midi : null,
       dur: n.dur || 0,
-    }));
+    })).sort(byTime);
     audioBuf = songObj.audioBuf || null;
     audioName = songObj.audioName || "";
     pendingAudioId = songObj.audioId || null;
@@ -166,25 +173,32 @@
     /* 若曲库里的歌带 audioId，从 IndexedDB 取回音频 */
     if (pendingAudioId && !audioBuf) {
       SongLib.getAudio(pendingAudioId).then((ab) => {
-        if (task !== audioRevision) return;
+        if (task !== bindingRevision) return;
         if (!ab) {
           $("ed-audio-name").textContent = "原音频不在本机，请重新选择 BGM。";
           return;
         }
-        AudioEngine.decodeFile(ab.slice(0)).then((buf) => {
-          if (task !== audioRevision) return;
+        return AudioEngine.decodeFile(ab.slice(0)).then((buf) => {
+          if (task !== bindingRevision) return;
           audioBuf = buf;
           $("ed-audio-name").textContent = "已加载原音频";
-        }).catch(() => {});
-      }).catch(() => {});
+        });
+      }).catch(() => {
+        if (task === bindingRevision) $("ed-audio-name").textContent = '原音频加载失败，请重新选择 BGM。';
+      });
     } else if (songObj && songObj.source === "synth" && !audioBuf) {
       SongLib.ensureBuiltinAudio(songObj).then((buf) => {
-        if (task === audioRevision && buf) audioBuf = buf;
+        if (task === bindingRevision && buf) audioBuf = buf;
       }).catch(() => {});
     }
     computeDuration();
     renderMeta();
     fitView();
+  }
+
+  // Portable charts carry no local database keys or decoded audio.
+  function openImported({ title, artist, bpm, offset, volume, notes }) {
+    open({ title, artist, bpm, offset, volume, notes });
   }
 
   function newSong(title) {
@@ -199,31 +213,37 @@
   }
 
   /* 导入本地音频：新建一首曲子并绑定 BGM */
-  function loadAudio(file, createChart = false) {
+  async function loadAudio(file, createChart = false) {
     const task = ++audioRevision;
-    const reader = new FileReader();
-    reader.onerror = () => { if (task === audioRevision) alert("无法读取音频文件"); };
-    reader.onload = () => {
+    $("btn-save").disabled = true;
+    let bytes;
+    try {
+      bytes = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = reader.onabort = reject;
+        reader.onload = () => resolve(reader.result);
+        reader.readAsArrayBuffer(file);
+      });
       if (task !== audioRevision) return;
       /* decodeAudioData 会销毁传入的 ArrayBuffer，先复制一份供保存用 */
-      const raw = reader.result.slice(0);
-      AudioEngine.decodeFile(raw).then((buf) => {
-        /* 先建好曲子（open 会重置 audioBuf/audioData），再绑定音频 */
-        const base = file.name.replace(/\.[^.]+$/, "");
-        if (task !== audioRevision) return;
-        stopPlay();
-        if (createChart || !songRef) newSong(base);
-        // Saving a copy must not replace the old chart's audio blob.
-        pendingAudioId = null;
-        audioBuf = buf;
-        audioData = reader.result;
-        audioName = file.name;
-        $("ed-title").value = $("ed-title").value || base;
-        $("ed-audio-name").textContent = "BGM：" + file.name;
-        draw();
-      }).catch((e) => { if (task === audioRevision) alert("音频解码失败：" + e.message); });
-    };
-    reader.readAsArrayBuffer(file);
+      const buf = await AudioEngine.decodeFile(bytes.slice(0));
+      if (task !== audioRevision) return;
+      const base = file.name.replace(/\.[^.]+$/, "");
+      if (playTimer || bgmSrc) stopPlay();
+      if (createChart || !songRef) newSong(base);
+      ++bindingRevision;
+      pendingAudioId = null;
+      audioBuf = buf;
+      audioData = bytes;
+      audioName = file.name;
+      $("ed-title").value = $("ed-title").value || base;
+      $("ed-audio-name").textContent = 'BGM：' + file.name;
+      draw();
+    } catch (e) {
+      if (task === audioRevision) alert(bytes ? '音频解码失败：' + (e?.message || file.name) : '无法读取音频文件');
+    } finally {
+      if (task === audioRevision) $("btn-save").disabled = false;
+    }
   }
 
   /* ---------- 绘制 ---------- */
@@ -234,11 +254,16 @@
 
   function draw() {
     const cw = w(), ch = h();
-    const dpr = window.devicePixelRatio || 1;
-    if (canvas.width !== cw * dpr || canvas.height !== ch * dpr) {
-      canvas.width = cw * dpr;
-      canvas.height = ch * dpr;
+    if (cw <= START_X + PAD_R || !ch) return;
+    if (pendingFit) {
+      pxPerSec = zoomScale((cw - START_X - PAD_R) / duration);
+      pendingFit = false;
     }
+    clampView();
+    const dpr = window.devicePixelRatio || 1;
+    const width = Math.round(cw * dpr), height = Math.round(ch * dpr);
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
     ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx2d.clearRect(0, 0, cw, ch);
 
@@ -281,7 +306,15 @@
     }
 
     /* 音符 */
-    for (const n of notes) {
+    // Include circles and labels which straddle either canvas edge.
+    const first = firstAt(viewStart - (START_X + 24) / pxPerSec);
+    const end = firstAt(viewEnd + (PAD_R + 24) / pxPerSec);
+    const preview = gesture?.preview;
+    for (let i = first; i < end; i++) {
+      if (!preview || notes[i] !== gesture.note) drawNote(notes[i]);
+    }
+    if (preview) drawNote(preview);
+    function drawNote(n) {
       const x = timeToX(n.time);
       const cy = laneCenterY(n.lane);
       const main = n.lane === 0 ? "91,140,255" : "255,91,160";
@@ -333,7 +366,7 @@
       }
 
       /* 选中高亮 */
-      if (n === selected || batch.has(n)) {
+      if (n === selected || n === preview || batch.has(n)) {
         ctx2d.strokeStyle = "#ffd166";
         ctx2d.lineWidth = 2.5;
         ctx2d.beginPath();
@@ -387,7 +420,10 @@
   /* 命中：返回 {note, part}（part: body | tail），tail 为长按尾柄 */
   function hitNote(px, py) {
     let best = null, bestD = 14;
-    for (const n of notes) {
+    const start = viewStart + (px - START_X) / pxPerSec;
+    const end = firstAt(start + bestD / pxPerSec);
+    for (let i = firstAt(start - bestD / pxPerSec); i < end; i++) {
+      const n = notes[i];
       const x = timeToX(n.time), cy = laneCenterY(n.lane);
       if (n.dur > 0) {
         const tailY = cy + n.dur * DUR_PX_PER_SEC;
@@ -400,19 +436,27 @@
     return best;
   }
 
+  function occupied(time, lane, except) {
+    for (let i = firstAt(time - 0.02); i < notes.length && notes[i].time <= time + 0.02; i++) {
+      const n = notes[i];
+      if (n !== except && n.lane === lane && Math.abs(n.time - time) < 0.02) return true;
+    }
+    return false;
+  }
+
   function addNote(t, lane, isHold) {
     const snap = snapSec();
-    const t2 = snap > 0 ? Math.round(t / snap) * snap : t;
-    if (notes.some((n) => n.lane === lane && Math.abs(n.time - t2) < 0.02)) return;
+    const time = +(snap ? Math.round(t / snap) * snap : t).toFixed(3);
+    if (occupied(time, lane)) { draw(); return; }
     checkpoint();
     const spb = 60 / currentBpm();
     notes.push({
-      time: +t2.toFixed(3),
+      time,
       lane: lane,
       midi: lane === 0 ? 72 : 76,
       dur: isHold ? +spb.toFixed(3) : 0,
     });
-    notes.sort((a, b) => a.time - b.time || a.lane - b.lane);
+    notes.sort(byTime);
     computeDuration();
     renderMeta();
     draw();
@@ -426,15 +470,69 @@
     draw();
   }
 
+  function beginGesture(type, p, hit, timeStamp) {
+    gesture = {
+      type, start: p, note: hit?.note, tail: hit?.part === "tail",
+      startView: viewStart, timeStamp, canAdd: !playTimer,
+    };
+    hoverSnap = null;
+  }
+
+  function moveGesture(p) {
+    const g = gesture, dx = p.x - g.start.x, dy = p.y - g.start.y;
+    if (!g.moved && Math.hypot(dx, dy) < (g.type === "touch" ? 8 : 5)) return;
+    g.moved = true;
+    if (!g.note) {
+      viewStart = g.startView - dx / pxPerSec;
+      clampView();
+    } else if (g.tail) {
+      const dur = Math.max(0.15, g.note.dur + dy / DUR_PX_PER_SEC);
+      g.preview = { ...g.note, dur: +dur.toFixed(3) };
+    } else {
+      const snap = snapSec(), t = xToTime(p.x);
+      const time = +(snap ? Math.round(t / snap) * snap : t).toFixed(3);
+      hoverSnap = snap ? time : null;
+      g.preview = { ...g.note, time, lane: yToLane(p.y) };
+    }
+  }
+
+  function finishGesture(p, timeStamp) {
+    const g = gesture;
+    if (p) moveGesture(p);
+    resetSelection();
+    if (!g.note) {
+      if (!g.moved && g.canAdd && !playTimer) {
+        addNote(xToTime(g.start.x), yToLane(g.start.y), timeStamp - g.timeStamp >= 500);
+      } else draw();
+      return;
+    }
+    const { note, preview } = g;
+    if (preview && (note.time !== preview.time || note.lane !== preview.lane || note.dur !== preview.dur) &&
+        (g.tail || !occupied(preview.time, preview.lane, note))) {
+      checkpoint();
+      Object.assign(note, preview);
+      notes.sort(byTime);
+      computeDuration();
+    }
+    selected = note;
+    controls();
+    draw();
+  }
+
+  function cancelGesture() {
+    if (!gesture && hoverSnap == null) return;
+    gesture = hoverSnap = null;
+    draw();
+  }
+
   canvas.addEventListener("mousedown", (e) => {
+    if (gesture || (e.button !== 0 && e.button !== 2)) return;
+    const p = canvasPos(e);
+    const hit = hitNote(p.x, p.y);
     if (e.button === 2) {
-      const p = canvasPos(e);
-      const hit = hitNote(p.x, p.y);
       if (hit) removeNote(hit.note);
       return;
     }
-    const p = canvasPos(e);
-    const hit = hitNote(p.x, p.y);
     if ((e.ctrlKey || e.metaKey) && hit) {
       if (selected) batch.add(selected);
       selected = null;
@@ -442,113 +540,90 @@
       controls(); draw(); return;
     }
     resetSelection();
-    if (hit) dragStart = snapshot();
-    downPos = p;
-    downNote = hit ? hit.note : null;
-    if (hit && hit.part === "tail") {
-      dragDur = hit.note;
-    } else if (hit) {
-      dragNote = hit.note;
-    } else if (!playTimer) {
-      addNote(xToTime(p.x), yToLane(p.y), e.shiftKey);
-    }
+    if (hit) beginGesture("mouse", p, hit, e.timeStamp);
+    else if (!playTimer) addNote(xToTime(p.x), yToLane(p.y), e.shiftKey);
+    else draw();
   });
+
+  function zoomAt(px, time, scale) {
+    pxPerSec = zoomScale(scale);
+    viewStart = time - (px - START_X) / pxPerSec;
+  }
 
   /* 滚轮：Ctrl+滚轮 缩放（围绕鼠标），普通滚轮 横向滑动 */
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
+    if (gesture) return;
+    hoverSnap = null;
     if (e.ctrlKey) {
-      const px = e.offsetX;
-      const tUnder = xToTime(px);
-      const factor = e.deltaY < 0 ? 1.3 : 1 / 1.3;
-      pxPerSec = Math.max(8, Math.min(500, pxPerSec * factor));
-      viewStart = tUnder - (px - START_X) / pxPerSec;
+      zoomAt(e.offsetX, xToTime(e.offsetX), pxPerSec * (e.deltaY < 0 ? 1.3 : 1 / 1.3));
     } else {
-      const dx = e.deltaX || e.deltaY;
-      viewStart += dx / pxPerSec;
+      viewStart += (e.deltaX || e.deltaY) / pxPerSec;
     }
-    clampView();
     draw();
   }, { passive: false });
 
   window.addEventListener("mousemove", (e) => {
-    const p = canvasPos(e);
-    const snap = snapSec();
-    if (dragDur) {
-      const cy = laneCenterY(dragDur.lane);
-      const len = Math.max(0.15, (p.y - cy) / DUR_PX_PER_SEC);
-      dragDur.dur = +len.toFixed(3);
-      computeDuration();
-      draw();
-      return;
+    if (gesture) {
+      if (gesture.type !== "mouse") return;
+      moveGesture(canvasPos(e));
+    } else {
+      if (e.target !== canvas) return;
+      const snap = snapSec();
+      const next = snap ? +(Math.round(xToTime(canvasPos(e).x) / snap) * snap).toFixed(3) : null;
+      if (hoverSnap === next) return;
+      hoverSnap = next;
     }
-    hoverSnap = snap > 0 ? +(Math.round(xToTime(p.x) / snap) * snap).toFixed(3) : null;
-    if (!dragNote) { draw(); return; }
-    const tx = xToTime(p.x);
-    dragNote.time = snap > 0 ? +Math.round(tx / snap) * snap : tx;
-    dragNote.time = +dragNote.time.toFixed(3);
-    dragNote.lane = yToLane(p.y);
-    computeDuration();
     draw();
   });
 
   window.addEventListener("mouseup", (e) => {
-    finishDrag();
-    /* 点击（无拖动）音符 = 选中 */
-    const p = canvasPos(e);
-    const moved = downPos ? Math.hypot(p.x - downPos.x, p.y - downPos.y) : 99;
-    if (downPos && downNote && !dragDur && moved < 5) {
-      selected = downNote; controls();
-      draw();
-    } else if (downPos && !downNote && !dragDur && moved < 5) {
-      selected = null;
-      draw();
-    }
-    dragNote = null;
-    dragDur = null;
-    dragId = null;
-    downPos = null;
-    downNote = null;
+    if (gesture?.type === "mouse" && e.button === 0) finishGesture(canvasPos(e), e.timeStamp);
+  });
+  window.addEventListener("blur", cancelGesture);
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  canvas.addEventListener("mouseleave", () => {
+    if (hoverSnap != null) { hoverSnap = null; draw(); }
   });
 
-  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
-  canvas.addEventListener("mouseleave", () => { hoverSnap = null; draw(); });
-
   /* 触摸支持（移动端） */
+  function pinchPoints(touches) {
+    const a = canvasPos(touches[0]), b = canvasPos(touches[1]);
+    return { center: (a.x + b.x) / 2, span: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)) };
+  }
   canvas.addEventListener("touchstart", (e) => {
     e.preventDefault();
-    const t = e.touches[0];
-    const p = canvasPos({ clientX: t.clientX, clientY: t.clientY });
-    const hit = hitNote(p.x, p.y);
-    resetSelection();
-    if (hit) { dragStart = snapshot(); selected = hit.note; controls(); }
-    if (hit && hit.part === "tail") dragDur = hit.note;
-    else if (hit) dragNote = hit.note;
-    else if (!playTimer) addNote(xToTime(p.x), yToLane(p.y), false);
+    const touches = e.targetTouches || e.touches;
+    if (touches.length === 2) {
+      // Switching to a pinch discards any one-finger drag or pending tap.
+      const { center, span } = pinchPoints(touches);
+      gesture = { type: "pinch", time: xToTime(center), span, scale: pxPerSec };
+      hoverSnap = null;
+      draw();
+    } else if (touches.length === 1) {
+      const p = canvasPos(touches[0]);
+      beginGesture("touch", p, hitNote(p.x, p.y), e.timeStamp);
+    } else cancelGesture();
   }, { passive: false });
   canvas.addEventListener("touchmove", (e) => {
     e.preventDefault();
-    if (!dragNote && !dragDur) return;
-    const t = e.touches[0];
-    const p = canvasPos({ clientX: t.clientX, clientY: t.clientY });
-    if (dragDur) {
-      const cy = laneCenterY(dragDur.lane);
-      dragDur.dur = +Math.max(0.15, (p.y - cy) / DUR_PX_PER_SEC).toFixed(3);
-      computeDuration();
-      draw();
-      return;
-    }
-    const snap = snapSec();
-    const tx = xToTime(p.x);
-    dragNote.time = snap > 0 ? +Math.round(tx / snap) * snap : tx;
-    dragNote.time = +dragNote.time.toFixed(3);
-    dragNote.lane = yToLane(p.y);
-    computeDuration();
+    const touches = e.targetTouches || e.touches;
+    if (gesture?.type === "pinch" && touches.length === 2) {
+      const { center, span } = pinchPoints(touches);
+      zoomAt(center, gesture.time, gesture.scale * span / gesture.span);
+    } else if (gesture?.type === "touch" && touches.length === 1) {
+      moveGesture(canvasPos(touches[0]));
+    } else return;
     draw();
   }, { passive: false });
-  for (const name of ["touchend", "touchcancel"]) {
-    canvas.addEventListener(name, () => { finishDrag(); dragNote = null; dragDur = null; draw(); });
-  }
+  canvas.addEventListener("touchend", (e) => {
+    if (gesture?.type === "pinch") cancelGesture();
+    else if (gesture?.type === "touch") {
+      const last = e.changedTouches?.[0];
+      finishGesture(last ? canvasPos(last) : null, e.timeStamp);
+    }
+  });
+  canvas.addEventListener("touchcancel", cancelGesture);
 
   /* ---------- 播放 / 试听 ---------- */
   function playToggle() {
@@ -598,7 +673,8 @@
       }
     }
 
-    for (const n of notes) {
+    for (let i = firstAt(t - 0.06); i < notes.length && notes[i].time <= t; i++) {
+      const n = notes[i];
       const key = n.time + "_" + n.lane;
       const delta = t - n.time;
       if (!playedSet.has(key) && delta >= 0 && delta < 0.06) {
@@ -618,7 +694,7 @@
       artist: (songRef && songRef.artist) || "自定义",
       bpm: currentBpm(),
       offset: currentOffset(),
-      volume: (songRef && songRef.volume) || 0.3,
+      volume: songRef?.volume ?? 0.3,
       audioId: pendingAudioId,
       notes: notes.map((n) => ({
         time: n.time,
@@ -641,21 +717,40 @@
     }
     const task = audioRevision;
     const song = buildSong();
-    if (audioData) {
-      if (!pendingAudioId) pendingAudioId = "a_" + Date.now().toString(36);
-      song.audioId = pendingAudioId;
-      $("btn-save").disabled = true;
-      const ok = await SongLib.saveAudio(pendingAudioId, audioData);
-      $("btn-save").disabled = false;
-      if (task !== audioRevision) return;
-      if (!ok) {
-        pendingAudioId = null;
-        alert("BGM 音频保存失败：浏览器本地存储空间不足或不可用。请换个小一点的音频文件重试。");
+    $("btn-save").disabled = true;
+    try {
+      if (audioData) {
+        const unique = window.crypto?.randomUUID?.() || Date.now().toString(36) + "_" + (++audioSerial);
+        song.audioId = "a_" + unique;
+        while (song.audioId === songRef?.audioId || SongLib.CustomStore.list?.some(s => s.audioId === song.audioId)) {
+          song.audioId += "_";
+        }
+      }
+      // Keep the lock through the current turn even if no audio write is needed.
+      const writingAudio = !!audioData;
+      const ok = await (writingAudio ? SongLib.saveAudio(song.audioId, audioData) : true);
+      if (task !== audioRevision) {
+        if (writingAudio && ok) await SongLib.discardUnlinkedAudio?.(song.audioId);
         return;
       }
+      if (!ok) throw new Error("Audio write failed");
+      if (audioData) {
+        // A retry after a chart-storage failure can reuse this committed blob.
+        pendingAudioId = song.audioId;
+        audioData = null;
+      }
+      if (SongLib.CustomStore.add(song) === false) throw new Error("Chart write failed");
+    } catch {
+      if (task === audioRevision) {
+        alert(audioData ? 'BGM 保存失败。请检查浏览器存储空间，再点保存重试。' :
+          '谱面保存失败。请重试或导出 JSON 备份。');
+      }
+      return;
+    } finally {
+      if (task === audioRevision) $("btn-save").disabled = false;
     }
-    SongLib.CustomStore.add(song);
-    if (window.Main && Main.refresh) Main.refresh();
+    if (window.Main?.revealNewChart) Main.revealNewChart();
+    else if (window.Main?.refresh) Main.refresh();
     alert("已保存到曲库：" + song.title);
     stopPlay();
   }
@@ -667,7 +762,7 @@
     a.href = URL.createObjectURL(blob);
     a.download = (song.title || "chart") + ".json";
     a.click();
-    URL.revokeObjectURL(a.href);
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
 
   function clear() {
@@ -714,11 +809,14 @@
       renderMeta(); draw(); e.preventDefault();
     } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
       const dir = e.key === "ArrowLeft" ? -1 : 1;
-      const sorted = notes.slice().sort((a, b) => a.time - b.time || a.lane - b.lane);
-      const idx = sorted.indexOf(selected);
+      const idx = notes.indexOf(selected);
       if (idx >= 0) {
-        const nx = sorted[idx + dir];
-        if (nx) { selected = nx; draw(); }
+        const nx = notes[idx + dir];
+        if (nx) {
+          selected = nx;
+          if (nx.time < viewStart || nx.time > viewStart + viewDur()) viewStart = nx.time - viewDur() / 2;
+          draw();
+        }
       }
       e.preventDefault();
     }
@@ -1027,6 +1125,7 @@
 
   window.Editor = {
     open,
+    openImported,
     newSong,
     loadAudio,
     autoGen,

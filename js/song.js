@@ -267,8 +267,9 @@
   function totalRks(count) {
     const N = count || 5;
     const list = [];
+    const catalog = new Map(getAllSongs().map(song => [song.id, song]));
     for (const id in BestStore.data) {
-      const s = getSong(id);
+      const s = catalog.get(id);
       const b = BestStore.data[id];
       if (!s || !b || !(b.rate > 0)) continue;
       list.push(rksOf(s.level, b.rate));
@@ -409,8 +410,16 @@
       return v == null ? fallback : v;
     } catch (e) { return fallback; }
   }
+  const pendingWrites = new Set();
   function saveJSON(key, val) {
-    try { localStorage.setItem(key, JSON.stringify(val)); } catch (e) {}
+    try {
+      localStorage.setItem(key, JSON.stringify(val));
+      pendingWrites.delete(key);
+      return true;
+    } catch {
+      pendingWrites.add(key);
+      return false;
+    }
   }
 
   let revision = 0;
@@ -443,6 +452,7 @@
         throw new Error("存档里的谱面有误");
       }
       ids.add(song.id);
+      song.notes.sort((a, b) => a.time - b.time || a.lane - b.lane);
       // A restored user chart must never be treated as a built-in or a practice session.
       song.source = "custom";
       delete song.practice;
@@ -455,7 +465,13 @@
   function parseSettings(settings) {
     if (!isRecord(settings) || !inRange(settings.calMs ?? 0, -200, 200) ||
         !inRange(settings.noteSpeed ?? 1.3, 0.5, 2.5)) throw new Error("校准或流速设置有误");
-    if (Array.isArray(settings.runs)) settings.runs = settings.runs.slice(-200);
+    if (Array.isArray(settings.runs)) {
+      settings.runs = settings.runs.filter(r => isRecord(r) && typeof r.id === "string" &&
+        Number.isSafeInteger(r.day) && inRange(r.rate, 0, 100)).slice(-200);
+    }
+    if (Array.isArray(settings.favorites)) {
+      settings.favorites = [...new Set(settings.favorites.filter(id => typeof id === "string" && /^[a-z0-9][a-z0-9_-]*$/i.test(id)))];
+    } else delete settings.favorites;
     return settings;
   }
   function localRecord(key, parse, fallback) {
@@ -465,39 +481,42 @@
   const CustomStore = {
     list: localRecord(CUSTOM_KEY, parseCustom, []),
     add(song) {
+      const ids = new Set(this.list.map(s => s.id));
+      let id = "c_" + Date.now().toString(36);
+      while (ids.has(id)) id += "_";
+      const copy = { ...song, id, source: "custom", volume: song.volume ?? 0.3,
+        notes: Array.isArray(song.notes) ? song.notes.slice() : song.notes };
+      parseCustom([copy]);
+      const next = this.list.concat(copy);
+      if (!saveJSON(CUSTOM_KEY, next)) {
+        throw new Error("浏览器没有存下谱面。请先导出 JSON，再检查可用空间或存储权限。");
+      }
       revision++;
-      song.id = "c_" + Date.now().toString(36);
-      while (this.list.some(s => s.id === song.id)) song.id += "_";
-      song.source = "custom";
-      song.volume = song.volume || 0.3;
-      Object.assign(song, calcDifficulty(song));
-      this.list.push(song);
-      saveJSON(CUSTOM_KEY, this.list);
-      dbPut("custom", this.list);
+      this.list = next;
+      dbPut("custom", next);
       syncToFile();
-      return song;
+      return copy;
     },
     remove(id) {
-      revision++;
-      this.list = this.list.filter((s) => s.id !== id);
-      saveJSON(CUSTOM_KEY, this.list);
-      dbPut("custom", this.list);
-      /* 同步删除该曲的成绩 / RKS 记录，避免残留 */
-      if (BestStore.data[id]) {
-        delete BestStore.data[id];
-        saveJSON(BEST_KEY, BestStore.data);
-        dbPut("best", BestStore.data);
-      }
+      if (!this.list.some(s => s.id === id)) return false;
+      const next = this.list.filter(s => s.id !== id);
+      const best = { ...BestStore.data };
+      delete best[id];
+      const settings = { ...Settings.data };
+      if (Array.isArray(settings.runs)) settings.runs = settings.runs.filter(r => r.id !== id);
+      if (Array.isArray(settings.favorites)) settings.favorites = settings.favorites.filter(k => k !== id);
+      restore(JSON.stringify({ best, settings, custom: next }));
       syncToFile();
+      return true;
     },
   };
 
   /* ---------- 最佳成绩 ---------- */
   const BestStore = {
     data: localRecord(BEST_KEY, parseBest, {}),
-    get(id) { return this.data[id] || null; },
+    get(id) { return Object.prototype.hasOwnProperty.call(this.data,id) ? this.data[id] : null; },
     update(id, stats) {
-      const prev = this.data[id] || { score: 0, maxCombo: 0, rate: 0 };
+      const prev = this.get(id) || { score: 0, maxCombo: 0, rate: 0 };
       const isNew = stats.score > prev.score;
       if (isNew || (stats.score === prev.score && stats.maxCombo >= prev.maxCombo)) {
         revision++;
@@ -519,22 +538,26 @@
     key: "kd_settings",
     data: localRecord("kd_settings", parseSettings, {}),
     get calMs() { return typeof this.data.calMs === "number" ? this.data.calMs : 0; },
+    update(values, sync = true) {
+      this.data = { ...this.data, ...values };
+      const saved = saveJSON(this.key, this.data);
+      if (saved && sync) syncToFile();
+      return saved;
+    },
     setCal(ms) {
-      this.data.calMs = Math.max(-200, Math.min(200, Math.round(ms)));
-      try { localStorage.setItem(this.key, JSON.stringify(this.data)); } catch (e) {}
+      this.update({calMs: Math.max(-200, Math.min(200, Math.round(ms)))});
       return this.data.calMs;
     },
-    /* 音符流速：音符从顶部落到判定线的用时（秒），越小越快 */
     get noteSpeed() { return typeof this.data.noteSpeed === "number" ? this.data.noteSpeed : 1.3; },
     setSpeed(v) {
-      this.data.noteSpeed = Math.min(2.5, Math.max(0.5, Math.round(v * 10) / 10));
-      try { localStorage.setItem(this.key, JSON.stringify(this.data)); } catch (e) {}
+      this.update({noteSpeed: Math.min(2.5, Math.max(0.5, Math.round(v * 10) / 10))});
       return this.data.noteSpeed;
     },
   };
 
   /* ---------- 存储可用性检测 ---------- */
   function storageOK() {
+    if (pendingWrites.size) return false;
     try {
       const k = "kd_probe";
       localStorage.setItem(k, "1");
@@ -561,7 +584,7 @@
       settings: Settings.data,
     }, null, 2);
   }
-  function restore(jsonStr) {
+  function validateBackup(jsonStr) {
     const d = JSON.parse(jsonStr);
     if (!isRecord(d) || (d.v != null && d.v !== 1) || !["best", "custom", "settings"].some(k => k in d)) {
       throw new Error("无法识别这个存档或版本");
@@ -571,6 +594,10 @@
     if ("best" in d) changes.push([BEST_KEY, parseBest(d.best), "best"]);
     if ("custom" in d) changes.push([CUSTOM_KEY, parseCustom(d.custom), "custom"]);
     if ("settings" in d) changes.push([Settings.key, parseSettings(d.settings), "settings"]);
+    return changes;
+  }
+  function restore(jsonStr) {
+    const changes = validateBackup(jsonStr);
     const original = [];
     try {
       for (const [key, value] of changes) {
@@ -586,7 +613,8 @@
       throw new Error("浏览器未能保存，请检查本地存储权限和空间");
     }
     revision++;
-    for (const [, value, type] of changes) {
+    for (const [key, value, type] of changes) {
+      pendingWrites.delete(key);
       if (type === "settings") Settings.data = value;
       else {
         if (type === "best") BestStore.data = value;
@@ -599,48 +627,46 @@
 
   /* 清空玩家记录：删除成绩、自编曲、设置、自制曲音频与文件夹授权（best、custom、audio 前缀、dirHandle）；
      游戏资源（内置曲音频缓存 builtin_audio 前缀）一律不动，避免清数据导致游戏无声 */
-  function clearAll() {
+  async function clearAll() {
     revision++;
-    try { localStorage.removeItem(BEST_KEY); } catch (e) {}
-    try { localStorage.removeItem(CUSTOM_KEY); } catch (e) {}
-    try { localStorage.removeItem(Settings.key); } catch (e) {}
+    dirHandle = null;
+    const keys = [BEST_KEY, CUSTOM_KEY, Settings.key, "kd_sort"];
+    let localOK = true;
+    for (const key of keys) {
+      try { localStorage.removeItem(key); }
+      catch { localOK = false; }
+    }
     BestStore.data = {};
     CustomStore.list = [];
     Settings.data = {};
-    dirHandle = null;
-    return new Promise((resolve) => {
-      (async () => {
-        try {
-          const db = await openDB();
-          if (db) {
-            const tx = db.transaction(DB_STORE, "readwrite");
-            const st = tx.objectStore(DB_STORE);
-            const keys = await new Promise((res) => {
-              const rq = st.getAllKeys();
-              rq.onsuccess = () => res(rq.result || []);
-              rq.onerror = () => res([]);
-            });
-            for (const k of keys) {
-              if (typeof k === "string" && (k === "best" || k === "custom" || k === "dirHandle" || k.indexOf("audio_") === 0)) {
-                try { st.delete(k); } catch (e) {}
-              }
+    pendingWrites.clear();
+    // Wait for the transaction commit. An aborted delete must not report success.
+    const db = await openDB();
+    if (!db) return false;
+    const dbOK = await new Promise(resolve => {
+      try {
+        const tx = db.transaction(DB_STORE, "readwrite");
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = tx.onabort = () => resolve(false);
+        const st = tx.objectStore(DB_STORE);
+        const query = st.getAllKeys();
+        query.onsuccess = () => {
+          try {
+            for (const k of query.result) {
+              if (typeof k === "string" && (["best","custom","dirHandle"].includes(k) || k.startsWith("audio_"))) st.delete(k);
             }
-          }
-        } catch (e) {}
-        resolve();
-      })();
+          } catch { tx.abort(); }
+        };
+      } catch { resolve(false); }
     });
+    return dbOK && localOK;
   }
 
-  /* 后台空闲时逐首预渲染内置曲音频（缓存缺失时用于恢复声音）；
-     用 requestIdleCallback 逐首调度并让出主线程，打歌进行中跳过，避免渲染卡顿影响游戏 */
-  async function preRenderBuiltin() {
-    for (const s of BUILTIN) {
-      await nextIdle();
-      if (window.Game && window.Game.isPlaying()) return;
-      try { await ensureBuiltinAudio(s); } catch (e) {}
-      await nextIdle();
-    }
+  // A warmup request never queues all tracks or touches player media.
+  async function preRenderBuiltin(song = BUILTIN[0]) {
+    await nextIdle();
+    if (!window.Game?.isPlaying?.()) return ensureBuiltinAudio(song);
+    return null;
   }
 
   /* ---------- 文件夹持久化（File System Access API + IndexedDB 句柄） ---------- */
@@ -688,17 +714,27 @@
   function setDirHandle(h) {
     revision++;
     dirHandle = h;
-    if (h) dbPut("dirHandle", h);
+    return h ? dbPut("dirHandle", h) : Promise.resolve(false);
   }
   async function saveToFile(handle = dirHandle) {
     if (!handle) return false;
+    const associated = handle === dirHandle;
+    const detached = () => associated && handle !== dirHandle;
+    let writer;
     try {
+      const snapshot = backup();
       const fh = await handle.getFileHandle("kuaidong-save.json", { create: true });
-      const w = await fh.createWritable();
-      await w.write(backup());
-      await w.close();
+      if (detached()) return false;
+      writer = await fh.createWritable();
+      if (detached()) throw new Error("Folder disconnected");
+      await writer.write(snapshot);
+      if (detached()) throw new Error("Folder disconnected");
+      await writer.close();
       return true;
-    } catch (e) { return false; }
+    } catch {
+      try { await writer?.abort?.(); } catch {}
+      return false;
+    }
   }
   async function loadFromFile(handle = dirHandle) {
     if (!handle) return null;
@@ -715,39 +751,98 @@
   function syncToFile() {
     const target = dirHandle;
     if (!target) return Promise.resolve(false);
-    fileQueue = fileQueue.then(() => target === dirHandle && saveToFile(target));
+    fileQueue = fileQueue.then(async () => {
+      if (target !== dirHandle) return false;
+      const ok = await saveToFile(target);
+      if (target === dirHandle && window.dispatchEvent && typeof CustomEvent !== "undefined") {
+        window.dispatchEvent(new CustomEvent("kd-folder-save", { detail: {ok} }));
+      }
+      return ok;
+    }).catch(() => false);
     return fileQueue;
   }
 
   /* ---------- BGM 音频持久化（存 IndexedDB，key 为 audio_<id>） ---------- */
   function saveAudio(id, arrayBuffer) { return dbPut("audio_" + id, arrayBuffer); }
   async function getAudio(id) { return dbGet("audio_" + id); }
-
-  /* 内置曲：把旋律+伴奏离线渲染成固定音频并存本地（渲染一次，之后直接播放）。
-     同一首歌的渲染加锁复用，避免预渲染与进游戏时重复渲染同一首导致卡顿 */
-  const builtinRenderQueue = {};
-  async function ensureBuiltinAudio(song) {
-    const key = "builtin_audio_v3_" + song.id;
-    let buf = await dbGet(key);
-    if (!buf) {
-      if (builtinRenderQueue[key]) {
-        buf = await builtinRenderQueue[key];
-      } else {
-        builtinRenderQueue[key] = (async () => {
-          try {
-            const b = await window.AudioEngine.renderSong(song.notes, song.bpm, song.prog);
-            if (b) await dbPut(key, b);
-            return b;
-          } catch (e) { return null; }
-        })();
-        buf = await builtinRenderQueue[key];
-        delete builtinRenderQueue[key];
-      }
-    }
-    return buf;
+  async function discardUnlinkedAudio(id) {
+    // Called only for this editor's canceled write, never for an imported reference.
+    if (typeof id !== "string" || !id.startsWith("a_")) return false;
+    const db = await openDB();
+    if (!db || CustomStore.list.some(s => s.audioId === id)) return false;
+    return new Promise(resolve => {
+      try {
+        const tx = db.transaction(DB_STORE,"readwrite");
+        tx.oncomplete = () => resolve(true);
+        tx.onabort = tx.onerror = () => resolve(false);
+        tx.objectStore(DB_STORE).delete("audio_" + id);
+      } catch { resolve(false); }
+    });
   }
 
-  /* 空闲回调：等浏览器空闲再干活，避免挤占主线程造成卡顿 */
+  // AudioBuffer is not structured-cloneable in several browsers. Keep one hot
+  // buffer and one replaceable PCM record. A failed cache write never blocks play.
+  const PCM_KEY = "builtin_audio_recent_v4";
+  const PCM_LIMIT = 32 * 1024 * 1024;
+  const builtinRenders = new Map();
+  let recentAudio = null;
+  let requestedSong = null;
+
+  function restoreAudio(entry, id) {
+    if (!entry || entry.id !== id || !Number.isInteger(entry.length) || entry.length < 1 ||
+        !inRange(entry.sampleRate, 8000, 192000) || !Array.isArray(entry.channels) ||
+        entry.channels.length < 1 || entry.channels.length > 2 ||
+        entry.channels.length * entry.length * 4 > PCM_LIMIT ||
+        !entry.channels.every(c => c instanceof Float32Array && c.length === entry.length)) return null;
+    try {
+      const audio = window.AudioEngine.ensureCtx().createBuffer(entry.channels.length, entry.length, entry.sampleRate);
+      entry.channels.forEach((c,i) => audio.copyToChannel(c,i));
+      return audio;
+    } catch { return null; }
+  }
+
+  async function cacheBuiltin(id, buffer) {
+    const size = buffer.length * buffer.numberOfChannels * 4;
+    if (!Number.isSafeInteger(size) || size <= 0 || size > PCM_LIMIT || buffer.numberOfChannels > 2) return;
+    try {
+      if (window.navigator?.storage?.estimate) {
+        const {quota, usage} = await window.navigator.storage.estimate();
+        // Keep space available for the player's own charts and audio.
+        if (Number.isFinite(quota-usage) && quota-usage < size + 64*1024*1024) return;
+      }
+      if (requestedSong !== id) return;
+      const channels = Array.from({length:buffer.numberOfChannels}, (_,i) => buffer.getChannelData(i));
+      await dbPut(PCM_KEY, {id, length:buffer.length, sampleRate:buffer.sampleRate, channels});
+    } catch { /* Quota and audio implementations vary across mobile browsers. */ }
+  }
+
+  async function ensureBuiltinAudio(song) {
+    const source = BUILTIN.find(s => s.id === song?.id);
+    if (!source || song !== source) return null;
+    const id = source.id;
+    requestedSong = id;
+    if (recentAudio?.id === id) return recentAudio.buffer;
+    if (builtinRenders.has(id)) return builtinRenders.get(id);
+    const task = (async () => {
+      const cached = restoreAudio(await dbGet(PCM_KEY), id);
+      let buffer = cached;
+      if (!buffer) {
+        try {
+          buffer = await window.AudioEngine.renderSong(source.notes, source.bpm, source.prog);
+        } catch { return null; }
+      }
+      if (!buffer) return null;
+      if (requestedSong === id) {
+        recentAudio = {id, buffer};
+        if (!cached) await cacheBuiltin(id, buffer);
+      }
+      return buffer;
+    })();
+    builtinRenders.set(id,task);
+    try { return await task; }
+    finally { builtinRenders.delete(id); }
+  }
+
   function nextIdle() {
     return new Promise((r) => {
       if (window.requestIdleCallback) window.requestIdleCallback(r, { timeout: 2000 });
@@ -780,18 +875,19 @@
       } catch {}
     }
     if (folder) {
-      dirHandle = folder;
-      if (!changed && [BEST_KEY, CUSTOM_KEY, Settings.key].every(missing)) {
-        try {
-          const txt = await loadFromFile(folder);
-          if (revision === initial && txt && [BEST_KEY, CUSTOM_KEY, Settings.key].every(missing)) {
+      // Do not associate an unreadable file, even if browser storage is populated.
+      try {
+        const txt = await loadFromFile(folder);
+        if (revision !== initial) return;
+        if (txt !== null) {
+          if (!changed && [BEST_KEY, CUSTOM_KEY, Settings.key].every(missing)) {
             restore(txt);
             changed = true;
-          }
-        } catch {
-          // Do not overwrite an unreadable file on the next score update.
-          dirHandle = null;
+          } else validateBackup(txt);
         }
+        dirHandle = folder;
+      } catch {
+        if (revision === initial) dirHandle = null;
       }
     }
     if (changed) window.dispatchEvent(new Event("kd-restored"));
@@ -811,6 +907,26 @@
       })),
     };
     return JSON.stringify(data, null, 2);
+  }
+
+  // Reopen exported charts without trusting IDs, file handles or scores.
+  function importJSON(raw) {
+    const data = JSON.parse(raw);
+    if (!isRecord(data) || typeof data.title !== "string" || !data.title.trim() ||
+        !Array.isArray(data.notes) || !data.notes.length || data.notes.length > 100000 ||
+        !inRange(data.bpm, 40, 300)) {
+      throw new Error("请选择编辑器导出的谱面 JSON。曲名不能为空，BPM 须在 40 至 300 之间，音符须在 1 至 100000 个之间。");
+    }
+    const notes = data.notes.map(n => {
+      if (!isRecord(n) || !inRange(n.t, 0, 86400) || ![0,1].includes(n.lane) ||
+          (n.m != null && !Number.isInteger(n.m)) || !inRange(n.m ?? 72, 0, 127) ||
+          !inRange(n.d ?? 0, 0, 86400)) throw new Error("谱面中有无效音符。");
+      return { time:n.t, lane:n.lane, midi:n.m ?? 72, dur:n.d ?? 0 };
+    });
+    const chart = { title:data.title.trim(), artist:data.artist ?? "", bpm:data.bpm,
+      offset:data.offset ?? 0, volume:data.volume ?? 0.3, notes };
+    parseCustom([{ ...chart, id:"c_import" }]);
+    return chart;
   }
 
   /* ---------- 谱面分享口令（KD1 紧凑编码：标题/艺术家/定数 + 音符位流 + 校验和） ---------- */
@@ -836,7 +952,7 @@
     for (let i = 0; i < a.length; i++) put8(a.charCodeAt(i));
     put16(Math.max(0, Math.min(65535, Math.round(song.bpm * 100))));
     put16((Math.round((song.offset || 0) * 1000) + 32768) & 0xffff);
-    put8(Math.max(0, Math.min(100, Math.round((song.volume || 0.3) * 100))));
+    put8(Math.max(0, Math.min(100, Math.round((song.volume ?? 0.3) * 100))));
     const notes = song.notes || [];
     put16(notes.length);
     let acc = 0, nbits = 0;
@@ -866,6 +982,7 @@
   function shareDecode(code) {
     let s = String(code || "").trim();
     if (s.indexOf("KD1-") === 0) s = s.slice(4);
+    if (s.length > 141000) throw new Error("口令过长，请改用谱面 JSON。");
     s = s.replace(/-/g, "+").replace(/_/g, "/");
     while (s.length % 4) s += "=";
     const bin = atob(s);
@@ -918,6 +1035,7 @@
       const dur = hasDur ? get(15) / 100 : 0;
       notes.push({ time: +time.toFixed(3), lane: lane, midi: midi, dur: dur ? +dur.toFixed(2) : 0 });
     }
+    if (p !== bytes.length - 1 || acc !== 0) throw new Error("口令包含多余内容。");
     return { title: title, artist: artist, bpm: bpm, offset: offset, volume: volume, notes: notes };
   }
 
@@ -934,6 +1052,7 @@
     rksOf,
     totalRks,
     exportJSON,
+    importJSON,
     shareEncode,
     shareDecode,
     backup,
@@ -946,6 +1065,7 @@
     syncToFile,
     saveAudio,
     getAudio,
+    discardUnlinkedAudio,
     ensureBuiltinAudio,
     preRenderBuiltin,
   };

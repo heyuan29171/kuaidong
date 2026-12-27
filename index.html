@@ -4,7 +4,9 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>快动 · 双轨下落音乐游戏</title>
-<link rel="stylesheet" href="css/style.css?v=44" />
+<meta name="application-version" content="1.2.0" />
+<meta name="referrer" content="no-referrer" />
+<link rel="stylesheet" href="css/style.css?v=45" />
 <link rel="manifest" href="manifest.webmanifest" />
 <meta name="theme-color" content="#0b0e1a" />
 <link rel="icon" href="img/kd-192.png" />
@@ -13,7 +15,7 @@
 <body>
 
 <header class="topbar">
-  <div class="brand">快动 <span>KUAIDONG</span></div>
+  <div class="brand"><svg viewBox="0 0 36 36" width="31" height="31" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="4.2" stroke-linecap="round"><path d="M4 15v6M11 8v20M18 4v28M25 10v16M32 15v6" /></svg>快动 <span>KUAIDONG</span></div>
   <nav class="nav">
     <button data-view="menu" class="active">曲库</button>
     <button data-view="game" title="从第一首内置曲开始">快速开局</button>
@@ -21,50 +23,82 @@
     <button data-view="tutorial">编辑教程</button>
   </nav>
   <div class="key-hint">键位：<b>A S D F</b> 左轨 &nbsp; <b>J K L ;</b> 右轨</div>
-  <a class="github-link" href="https://github.com/heyuan29171/kuaidong" target="_blank" rel="noopener" title="喜欢就点个 Star 吧 ⭐">⭐ Star 快动</a>
+  <a class="github-link" href="https://github.com/heyuan29171/kuaidong" target="_blank" rel="noopener noreferrer" title="喜欢就点个 Star 吧 ⭐">⭐ Star 快动</a>
 </header>
 
 <main>
   <!-- 曲库 -->
   <section id="view-menu" class="view active">
-    <h2 class="view-title">曲库</h2>
-    <p class="sub">选择一首歌开始游戏，或编辑谱面</p>
-    <div id="storage-status" class="storage-status"></div>
-    <div class="lboard-row">
-      <div id="rks-total" class="rks-total" title="历史最佳 5 首的平均 RKS（参考 Phigros 的实力评分）">RKS 0.00</div>
-      <span id="rank-status" class="rank-status unknown">排行榜：…</span>
+    <div class="library-head">
+      <div class="library-title"><h1>曲库</h1><span id="song-count" role="status"></span></div>
+      <div class="status-area">
+        <span id="storage-status" class="storage-status"></span>
+        <button id="rank-status" class="rank-status" type="button" aria-haspopup="dialog">榜单隐私</button>
+      </div>
+    </div>
+    <div class="menu-overview">
+      <div class="daily-banner">
+        <div class="daily-art" aria-hidden="true" id="daily-art"></div>
+        <div class="daily-heading"><span>今日挑战</span><span id="daily-target"></span></div>
+        <h2 id="daily-name"></h2>
+        <div id="daily-info"></div>
+        <div class="daily-actions">
+          <button class="btn primary" id="daily">开始挑战</button>
+          <button class="btn" id="daily-practice">分段练习</button>
+        </div>
+      </div>
+      <div class="profile-panel">
+        <div class="stats-line">
+          <div><span class="eyebrow">个人实力</span><div id="rks-total" class="rks-total" title="最佳 5 首 RKS 的平均值，未满 5 首按 0 补足">RKS 0.00</div></div>
+          <button id="btn-scores" class="link-btn">我的成绩</button>
+        </div>
+        <div class="library-progress"><span id="played-label">已完成</span><span id="played-count"></span></div>
+        <div class="progress-track"><span id="played-progress"></span></div>
+        <div class="setting-actions">
+          <button class="btn" id="btn-calib">判定校准</button>
+          <button class="btn" id="btn-keys">键位设置</button>
+        </div>
+      </div>
     </div>
     <div class="song-toolbar">
-      <button class="btn primary" id="daily"></button>
-      <button class="btn" id="btn-keys">键位设置</button>
-      <label class="sort-label">排序
-        <select id="sort-select">
-          <option value="default">默认</option>
+      <div id="filters" role="group" aria-label="筛选曲库">
+        <button type="button" data-filter="all" aria-pressed="true">全部</button>
+        <button type="button" data-filter="favorite" aria-pressed="false">收藏</button>
+        <button type="button" data-filter="custom" aria-pressed="false">自制谱</button>
+      </div>
+      <label class="song-search"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="10" cy="10" r="6.5"/><path d="M15 15l6 6"/></svg><input type="search" id="song-query" placeholder="搜索曲名或作者" aria-label="搜索曲名或作者" maxlength="100" autocomplete="off" /></label>
+      <label class="sort-label">
+        <select id="sort-select" aria-label="曲库排序">
+          <option value="default">默认排序</option>
           <option value="title">标题 A-Z</option>
           <option value="bpm">BPM 从高到低</option>
           <option value="stars">难度从高到低</option>
-          <option value="notes">音符数从多到少</option>
-          <option value="best">最佳成绩从高到低</option>
+          <option value="notes">音符从多到少</option>
+          <option value="best">最佳成绩</option>
           <option value="recent">最近游玩</option>
         </select>
       </label>
     </div>
     <div id="song-list" class="song-list"></div>
-    <div id="import-box" class="import-box">
-      <input type="file" id="audio-file" accept="audio/*" hidden />
-      <button id="btn-import-audio" class="btn">导入本地音频做 BGM</button>
-      <button id="btn-calib" class="btn">判定校准</button>
-      <button id="btn-scores" class="btn">我的成绩</button>
-      <span class="hint">（可选）导入后需在编辑器里给这首曲子编排谱面</span>
-    </div>
-    <div class="import-box">
-      <button id="btn-backup" class="btn">导出存档</button>
-      <button id="btn-dir" class="btn primary">保存到本地文件夹</button>
-      <input type="file" id="backup-file" accept="application/json" hidden />
-      <button id="btn-restore" class="btn">导入存档</button>
-      <button id="btn-share-import" class="btn">粘贴谱面口令</button>
-      <button id="btn-clear-all" class="btn ghost">清空本地记录</button>
-      <span class="hint">若刷新后成绩丢失，点「保存到本地文件夹」可自动恢复</span>
+    <div class="collection-tools">
+      <div class="import-box" id="import-box">
+        <h3>制作谱面</h3>
+        <input type="file" id="audio-file" accept="audio/*" hidden />
+        <input type="file" id="chart-file" accept=".json,application/json" hidden />
+        <button id="btn-import-audio" class="btn">导入本地音频做 BGM</button>
+        <button id="btn-import-chart" class="btn">导入谱面 JSON</button>
+        <button id="btn-share-import" class="btn">粘贴谱面口令</button>
+        <p class="hint">自选音频只在本机使用。谱面和存档都不包含音频文件。</p>
+      </div>
+      <div class="import-box">
+        <h3>本地存档</h3>
+        <button id="btn-backup" class="btn">导出存档</button>
+        <input type="file" id="backup-file" accept="application/json" hidden />
+        <button id="btn-restore" class="btn">导入存档</button>
+        <button id="btn-dir" class="btn">关联文件夹</button>
+        <button id="btn-clear-all" class="btn ghost">清空记录</button>
+        <p class="hint" id="folder-status">换设备前请先导出存档，再单独保留原音频。</p>
+      </div>
     </div>
   </section>
 
@@ -84,8 +118,10 @@
         <span class="hud-item">进度 <b id="hud-progress">0%</b></span>
       </div>
     </div>
+    <div class="song-timer" aria-hidden="true"><div id="progress-fill"></div></div>
     <div class="play-area">
       <div class="judge-line"></div>
+      <div id="game-loading" role="status" hidden><span class="loading-indicator"></span><span id="loading-text">正在准备音频</span></div>
       <div class="lane lane-0">
         <div class="lane-label">A S D F</div>
         <div class="judge-target"><span class="target-ring r1"></span><span class="target-ring r2"></span></div>
@@ -98,7 +134,7 @@
       </div>
       <div id="judge-pop" class="judge-pop"></div>
       <!-- 打歌助手角色（Q 版莱特） -->
-      <div id="avatar" class="avatar-wrap">
+      <div id="avatar" class="avatar-wrap" aria-hidden="true">
         <div id="avatar-combo" class="avatar-combo">0</div>
         <img id="avatar-img" class="avatar-img" src="img/lycaon-idle.svg" alt="助手" />
         <div id="avatar-msg" class="avatar-msg"></div>
@@ -110,7 +146,7 @@
       <div id="pause-overlay" class="pause-overlay hidden">
         <div class="pause-box">
           <h3>已暂停</h3>
-          <p>继续后从暂停处往前 3 秒开始（最多回到开头），已判定的音符会跳过</p>
+          <p>继续会回退最多 3 秒，跳过已判定的音符。遇到未按完的长条，提前按住对应轨道就能接上。</p>
           <div class="pause-btns">
             <button id="btn-pause-resume" class="btn primary">继续</button>
             <button id="btn-pause-restart" class="btn">重新开始</button>
@@ -120,7 +156,7 @@
     </div>
 
     <div class="game-controls">
-      <button id="btn-game-back" class="btn">退出</button>
+      <button id="btn-focus" class="btn" aria-pressed="false" title="隐藏助手并减少动效">专注模式</button>
       <span id="game-state-tip" class="hint">按轨道上的键或轻触左右半屏</span>
     </div>
     <div id="result-panel" class="result-panel hidden">
@@ -138,6 +174,7 @@
       <div id="review"></div>
       <div class="result-ops">
         <button id="btn-retry" class="btn primary">再玩一次</button>
+        <button id="btn-retry-bars" class="btn" hidden>练习失分段</button>
         <button id="btn-offer-rank" class="btn" hidden>匿名上榜</button>
         <button id="btn-to-menu" class="btn">返回曲库</button>
       </div>
@@ -174,7 +211,8 @@
     </div>
     <div class="editor-meta">
       <span id="ed-note-count" class="hint">音符：0</span>
-      <span class="hint">点击添加 · Shift+点击加长按 · 拖动移动（有吸附参考线）· 拖长按尾部改时长 · 右键删除 · 空格播放 · 点击音符选中后用 ↑/↓ 调音高、←/→ 切换 · 滚轮滑动时间轴、Ctrl+滚轮缩放</span>
+      <span class="hint desktop-edit">点击添加 · Shift 加长按 · 拖动尾柄改时长 · 右键删除 · ↑↓ 调音高 · 空格试听 · 滚轮平移 · Ctrl 加滚轮缩放</span>
+      <span class="hint touch-edit">轻点空白添加，按住半秒添加长按。滑动空白处平移，双指缩放。拖音符可移动，拖尾柄可调时长。</span>
     </div>
     <div class="canvas-wrap">
       <canvas id="editor-canvas"></canvas>
@@ -188,9 +226,14 @@
     <p class="sub">编好谱面并保存，再回到曲库游玩</p>
 
     <div class="tutorial">
+      <div class="tut-block touch-edit">
+        <h3>手机编谱</h3>
+        <p>轻点空白放一个音符，按住半秒再松开可放长按。滑动空白处平移时间轴，双指捏合或展开缩放。拖动音符可移动，拖动长条的尾柄可调时长。要删除音符，先点选，再点「删除选中」。</p>
+      </div>
       <div class="tut-block">
         <h3>1. 新建或打开谱面</h3>
         <ul>
+          <li>点曲库里的「导入谱面 JSON」打开之前导出的文件。编辑器不会读取文件里附带的本地音频标识。需要背景音乐时，请重新选择音频。</li>
           <li>曲库页点 <b>“导入本地音频做 BGM”</b>，选择 mp3 / wav / ogg：会新建一首曲子并把音频设为其背景音乐（可选，纯合成曲可直接做谱）。</li>
           <li>或在编辑器顶部输入曲名、BPM、偏移直接开始空谱面编辑；点自定义曲卡片的 <b>“编辑谱面”</b> 可修改。（内置曲谱面为固定内容，不可编辑）</li>
         </ul>
@@ -238,7 +281,7 @@
           <li>点 <b>“保存到曲库”</b>：谱面存入曲库（浏览器本地保存），自动计算难度等级。</li>
           <li>点 <b>“复制分享口令”</b>：生成 KD1 口令，朋友拿到口令和 BGM 文件后，在曲库点 <b>“粘贴谱面口令”</b> 导入（再从「编辑谱面」配上 BGM）就能玩到你的谱面；曲库自定义曲卡片上的 <b>“分享”</b> 按钮也可导出。</li>
           <li>回曲库点 <b>“游玩”</b>，按轨道上的键敲击，长按按住不放，双押两键同按。</li>
-          <li>打歌中可随时点 <b>“暂停”</b>（或按 <b>P / 空格</b>）暂停：点「继续」会从暂停处往前 3 秒接着打（最多回到开头，已判定的音符会跳过），点「重新开始」则从头重打。</li>
+          <li>打歌时按 P、空格或点「暂停」。继续会回退最多 3 秒，已完成的音符不再计分。暂停时还没按完的长条，需要提前按住对应轨道接回。</li>
         </ul>
       </div>
 
@@ -250,7 +293,7 @@
 </main>
 
 <!-- 判定校准弹层 -->
-<div id="calib-modal" class="modal hidden">
+<div id="calib-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="判定校准">
   <div class="modal-box calib-box">
     <h3>判定校准</h3>
     <p class="hint">总是按晚了就调高数值，按早了就调低。正数让判定时间延后，负数让它提前，范围为 ±200 ms。</p>
@@ -287,7 +330,7 @@
 </div>
 
 <!-- 我的成绩弹层 -->
-<div id="scores-modal" class="modal hidden">
+<div id="scores-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="我的成绩">
   <div class="modal-box">
     <h3>我的成绩</h3>
     <div id="scores-list" class="scores-list"></div>
@@ -298,7 +341,7 @@
 </div>
 
 <!-- 全局排行榜弹层 -->
-<div id="rank-modal" class="modal hidden">
+<div id="rank-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="rank-title">
   <div class="modal-box">
     <h3 id="rank-title">排行榜</h3>
     <p class="sub">点击「联网查榜」会向腾讯云发送本曲编号。网关能看到你的 IP 地址和浏览器请求信息。</p>
@@ -311,7 +354,7 @@
 </div>
 
 <!-- 匿名上榜确认 -->
-<div id="rank-submit-modal" class="modal hidden">
+<div id="rank-submit-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="提交匿名成绩">
   <div class="modal-box">
     <h3>提交匿名成绩</h3>
     <p class="sub">点击「确认提交」会向腾讯云发送曲目编号、随机代号、分数和达成率。网关能看到你的 IP 地址和浏览器请求信息。进入前十后，代号、分数和达成率会公开显示。</p>
@@ -323,9 +366,19 @@
   </div>
 </div>
 
+<dialog id="privacy-settings" class="setup" aria-labelledby="privacy-heading">
+  <h3 id="privacy-heading">榜单隐私</h3>
+  <p>本机保存成绩、自制谱面和音频。查榜时，快动会向腾讯云发送所选的内置曲目编号。</p>
+  <p>每局都会生成新的随机代号。你确认上榜后，快动才会发送曲目编号、代号、分数和达成率。进入前十的成绩会公开显示。</p>
+  <p>联网会让网关看到 IP 地址和浏览器请求信息。开启下方开关后，快动会停用查榜和上榜，仍可正常打歌。</p>
+  <label class="privacy-toggle">仅在本机记分<input type="checkbox" id="local-only" /></label>
+  <p role="status" id="privacy-state"></p>
+  <form method="dialog"><button class="btn primary">完成</button></form>
+</dialog>
+
 <dialog id="practice" class="setup">
   <h3 id="practice-title"></h3>
-  <p>每小节 4 拍，含结束小节。仅复盘最后一轮。练习成绩不参与排名或个人纪录。</p>
+  <p>每小节 4 拍。跨界长条按练习范围截取。仅复盘最后一轮，练习成绩不参与排名或个人纪录。</p>
   <label>开始小节 <input type="number" class="ed-num" min="1" id="bar-from" /></label>
   <label>结束小节 <input type="number" class="ed-num" min="1" id="bar-to" /></label>
   <label>速度 <select id="practice-speed" class="ed-num"><option>0.5</option><option selected>0.75</option><option>1</option></select></label>
@@ -342,14 +395,14 @@
   <form method="dialog"><button type="button" id="keys-save" class="btn primary">保存</button> <button type="button" id="keys-default" class="btn">恢复默认</button> <button class="btn">取消</button></form>
 </dialog>
 
-<footer class="footer">双轨下落 · 内置合成曲 · 谱面编辑器 · 浏览器直接游玩 · <a href="https://github.com/heyuan29171/kuaidong" target="_blank" rel="noopener">GitHub 仓库</a> · <a href="https://github.com/heyuan29171/kuaidong" target="_blank" rel="noopener">点个 ⭐</a></footer>
+<footer class="footer">快动 <b>v1.2.0</b> · 双轨音游 · <a href="https://github.com/heyuan29171/kuaidong" target="_blank" rel="noopener noreferrer">GitHub 仓库</a></footer>
 
-<script src="js/song.js?v=44"></script>
-  <script src="js/audio.js?v=44"></script>
-  <script src="js/training.js?v=44"></script>
-  <script src="js/game.js?v=44"></script>
-  <script src="js/leaderboard.js?v=44"></script>
-  <script src="js/editor.js?v=44"></script>
-  <script src="js/main.js?v=44"></script>
+<script src="js/song.js?v=45"></script>
+  <script src="js/audio.js?v=45"></script>
+  <script src="js/training.js?v=45"></script>
+  <script src="js/game.js?v=45"></script>
+  <script src="js/leaderboard.js?v=45"></script>
+  <script src="js/editor.js?v=45"></script>
+  <script src="js/main.js?v=45"></script>
 </body>
 </html>

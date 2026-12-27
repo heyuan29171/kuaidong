@@ -23,3 +23,20 @@ build/
 
 # 自托管后端运行时数据（排行榜 JSON，绝不上传）
 server/data/
+
+# Player exports, local media and generated site packages
+kuaidong-save*.json
+leaderboard*.json
+.env
+.env.*
+*.mp3
+*.wav
+*.flac
+*.aiff
+*.m4a
+*.opus
+*.ogg
+*.aac
+*.webm
+*.zip
+/public/

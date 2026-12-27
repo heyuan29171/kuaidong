@@ -1,7 +1,7 @@
 /* =========================================================
  * 双轨下落游戏核心（game.js）
  * 玩法：音符从轨道顶部下落，落入判定线中央的靶心圆圈即最佳时机。
- * 左轨：F / ←；右轨：J / →。普通音符敲击；长按音符按住不放；
+ * 左右轨道使用当前键位设置。普通音符敲击，长按音符按住不放。
  * 双押音符需两轨同时按下（有提示）。玩家敲击即演奏旋律。
  * ========================================================= */
 (function () {
@@ -10,16 +10,20 @@
   const APPROACH = 1.3;          // 音符提前多少秒开始下落（默认流速）
   let approach = APPROACH;     // 实际流速（可被设置覆盖）
   const JUDGE_LINE_RATIO = 0.78; // 判定线在轨道中的纵向比例
-  const WINDOW = { perfect: 0.055, good: 0.13, miss: 0.16 };
+  const WINDOW = { perfect: 0.055, miss: 0.16, release: 0.2 };
+  const EPS = 1e-9; // Keep inclusive timing boundaries stable after clock subtraction.
+  const DEFAULT_ROOTS = [60, 55, 57, 53];
 
   const $ = (id) => document.getElementById(id);
   const el = {
     notes: [$("notes-0"), $("notes-1")],
+    area: document.querySelector(".play-area"),
     pop: $("judge-pop"),
     hudScore: $("hud-score"),
     hudCombo: $("hud-combo"),
     avatarCombo: $("avatar-combo"),
     hudProgress: $("hud-progress"),
+    timer: $("progress-fill"),
     songTitle: $("game-song-title"),
     songMeta: $("game-song-meta"),
     stateTip: $("game-state-tip"),
@@ -35,7 +39,7 @@
   function setAvatar(state) {
     const img = document.getElementById("avatar-img");
     const msg = document.getElementById("avatar-msg");
-    if (!img) return;
+    if (!img || window.SongLib?.Settings?.data?.focusPlay === true) return;
     /* 切换图片 */
     const src = state === "perfect" ? "img/lycaon-happy.svg"
               : state === "good"    ? "img/lycaon-excite.svg"
@@ -62,41 +66,46 @@
   let state = "idle"; // idle | playing | paused | finished
   let song = null;
   let audioBuf = null;
-  let notes = [];          // [{time,lane,midi,dur,el,judged,result,holding,holdEl}]
+  let notes = [];
+  let nextNote = 0;
+  const active = new Set(); // Visible notes, unfinished holds and fading hits.
+  const barLines = new Map();
+  let barDuration = 2;
+  let progress = -1;
   let baseTime = 0;
   let offset = 0;
   let songOffset = 0;
-  let timer = null;
   let raf = null;
-  let bgmSrc = null;
-  let beatIndex = 0;
-  let nextBeatTime = 0;
-  let currentRoot = 60;       // 当前 BGM 和弦根音（判定音效/无固定音高音符跟随）
   let lastNoteTime = 0;
   let pxPerSec = 100;
   const inputs = [new Set(), new Set()];
   let round = 1;
   let loadToken = 0;
   let session = 0;
-  let held = [false, false];      // 当前按键按住状态
-  let doubleTimes = {};           // time -> true（双押时刻）
-  let barLines = [];              // 每小节辅助下落线
   let avatarTimer = null;
+  let comboTimer = null;
   let pausedAt = 0;            // 暂停时刻的歌曲时间
-  let preNoteIdx = 0;          // 预创建音符进度（分批，避免一次性卡顿）
-  let preLineIdx = 0;
   let stats = { score: 0, combo: 0, maxCombo: 0, perfect: 0, good: 0, miss: 0 };
 
   let judgeYCache = 300;
   function recalcJudgeY() {
-    const area = document.querySelector(".play-area");
-    judgeYCache = area ? area.clientHeight * JUDGE_LINE_RATIO : 300;
+    judgeYCache = el.area ? el.area.clientHeight * JUDGE_LINE_RATIO : 300;
     pxPerSec = judgeYCache / approach;
-    for (const n of notes) {
-      if (n.dur > 0 && n.el && !n.judged) n.el.style.height = pxPerSec * n.dur + "px";
-    }
   }
-  function judgeYpx() { return judgeYCache; }
+
+  function rootAt(now) {
+    // Match the existing 120 ms lookahead, independent of the player's calibration.
+    const bar = Math.max(0, Math.floor((now + offset - songOffset + 0.12) / barDuration));
+    return song.prog?.length ? song.prog[bar % song.prog.length].r : DEFAULT_ROOTS[bar % 4];
+  }
+
+  function syncFocus() {
+    const enabled = window.SongLib?.Settings?.data?.focusPlay === true;
+    el.area?.classList?.toggle?.("focus-play", enabled);
+    const button = $("btn-focus");
+    button?.setAttribute?.("aria-pressed",String(enabled));
+    if (el.avatarCombo) el.avatarCombo.textContent = stats?.combo || 0;
+  }
 
   function loadSong(songObj) {
     loadToken++;
@@ -134,10 +143,14 @@
     if (!audioBuf) return;
     const p = song.practice;
     const speed = p?.speed || 1;
+    // A negative chart offset can put the intended start before the audio clock.
+    const late = Math.max(0, AudioEngine.currentTime() - when);
+    when += late;
+    seconds += late;
     const from = (p?.start || 0) + Math.max(0, seconds) * speed;
     if (from >= audioBuf.duration) return;
     const at = when + Math.max(0, -seconds);
-    bgmSrc = AudioEngine.playBuffer(audioBuf, at, false, from, true, speed);
+    const bgmSrc = AudioEngine.playBuffer(audioBuf, at, false, from, true, speed);
     if (p && bgmSrc) bgmSrc.stop(at + Math.max(0, p.length - Math.max(0, seconds)));
   }
 
@@ -152,220 +165,187 @@
       p.speed + "× · 第 " + round + "/" + p.loops + " 轮";
     else el.stateTip.textContent = "按轨道上的键或轻触左右半屏，长条请按住。";
     state = "playing";
+    syncFocus();
     songOffset = song.offset || 0;
     const calMs = (window.SongLib && window.SongLib.Settings) ? window.SongLib.Settings.calMs : 0;
     offset = songOffset + calMs / 1000;   /* 判定时间轴 = 歌曲偏移 + 玩家校准偏移 */
     approach = (window.SongLib && window.SongLib.Settings) ? (window.SongLib.Settings.noteSpeed || APPROACH) : APPROACH;
+    clearTrack();
     recalcJudgeY();
     notes = song.notes.slice().sort((a, b) => a.time - b.time || a.lane - b.lane).map((n) => ({
       time: n.time, lane: n.lane, midi: n.midi, dur: n.dur || 0,
       el: null, judged: false, result: null, holding: false,
     }));
     lastNoteTime = notes.reduce((end, n) => Math.max(end, n.time + n.dur), p?.length || 0.001);
-    baseTime = ctx.currentTime + 0.2;
-    beatIndex = 0;
-    nextBeatTime = baseTime + songOffset; /* BGM 与鼓点只随歌曲偏移，不被校准影响 */
+    nextNote = 0;
+    barDuration = 240 / song.bpm;
     inputs.forEach(keys => keys.clear());
-    held = [false, false];
-    doubleTimes = {};
-
-    /* 每小节辅助下落线（4 拍一条，节拍起点落在判定线） */
-    document.querySelectorAll(".beat-line").forEach((x) => x.remove());
-    const barDur0 = 4 * (60 / song.bpm);
-    barLines = [];
-    for (let t = 0; t <= lastNoteTime + barDur0; t += barDur0) {
-      barLines.push({ time: +t.toFixed(3), el: null });
-    }
-    /* 双押检测：按时间分组（O(n)） */
-    const byTime = {};
-    for (let i = 0; i < notes.length; i++) {
-      const t = notes[i].time;
-      (byTime[+t.toFixed(3)] = byTime[+t.toFixed(3)] || []).push(notes[i].lane);
-    }
-    doubleTimes = {};
-    for (const t in byTime) {
-      const lanes = byTime[t];
-      if (lanes.includes(0) && lanes.includes(1)) doubleTimes[+t] = true;
+    // Practice speeds can produce fractional milliseconds. Compare the same
+    // rounded timestamp on both sides of a chord.
+    for (let first = 0; first < notes.length;) {
+      const ms = Math.round(notes[first].time * 1000);
+      let end = first + 1, lanes = 1 << notes[first].lane;
+      while (end < notes.length && Math.round(notes[end].time * 1000) === ms) {
+        lanes |= 1 << notes[end++].lane;
+      }
+      if (lanes === 3) for (let i = first; i < end; i++) notes[i].double = true;
+      first = end;
     }
     stats = { score: 0, combo: 0, maxCombo: 0, perfect: 0, good: 0, miss: 0 };
     updateHud();
     el.res.record.textContent = "";
     $("result-panel").classList.add("hidden");
-    el.pop.innerHTML = "";
-    el.notes[0].innerHTML = "";
-    el.notes[1].innerHTML = "";
-
+    progress = 0;
+    el.hudProgress.textContent = "0%";
+    if (el.timer?.style) el.timer.style.transform = "scaleX(0)";
+    baseTime = ctx.currentTime + 0.2;
     playFrom(baseTime + songOffset, 0);
-
-    const spb = 60 / song.bpm;
-    const prog = (song.prog && song.prog.length) ? song.prog : [{ r: 60, t: 4 }, { r: 55, t: 4 }, { r: 57, t: 3 }, { r: 53, t: 4 }];
-    timer = setInterval(() => {
-      const now = AudioEngine.currentTime();
-      while (nextBeatTime < now + 0.12) {
-        /* 每小节更新和弦根音（供判定音效/无固定音高音符跟随），不产生任何 BGM 声音 */
-        if (beatIndex % 4 === 0) {
-          const bar = Math.floor(beatIndex / 4);
-          const ch = prog[bar % prog.length];
-          currentRoot = ch.r;
-        }
-        beatIndex++;
-        nextBeatTime += spb;
-      }
-    }, 25);
-
-    /* 预创建全部音符与辅助线（分批、初始隐藏），避免游戏中途创建 DOM 卡顿 */
-    precreateAll();
 
     raf = requestAnimationFrame(tick);
     if (document.hidden) pause();
   }
 
-  /* 分批预创建音符与辅助线：每帧最多跑 8ms，首个音符落下前（约 1.3s）完成 */
-  function precreateAll() {
-    preNoteIdx = 0;
-    preLineIdx = 0;
-    const token = session;
-    const step = () => {
-      if (session !== token || (state !== "playing" && state !== "paused")) return;
-      const t0 = performance.now();
-      while (preNoteIdx < notes.length && performance.now() - t0 < 8) {
-        const n = notes[preNoteIdx++];
-        if (!n.el && !n.judged) precreateNoteEl(n);
-      }
-      const area = document.querySelector(".play-area");
-      while (preLineIdx < barLines.length && performance.now() - t0 < 8) {
-        const b = barLines[preLineIdx++];
-        if (b.el) continue;
-        const d = document.createElement("div");
-        d.className = "beat-line pre";
-        area.appendChild(d);
-        b.el = d;
-      }
-      if (preNoteIdx < notes.length || preLineIdx < barLines.length) requestAnimationFrame(step);
-    };
-    step();
+  function clearTrack(rewind = false) {
+    for (const n of active) {
+      n.el = null;
+      if (!rewind || (n.judged && !n.holding)) active.delete(n);
+    }
+    for (const lane of el.notes) lane.innerHTML = "";
+    el.pop.innerHTML = "";
+    for (const line of barLines.values()) line.remove();
+    barLines.clear();
   }
 
   function elapsed() {
     return AudioEngine.currentTime() - baseTime - offset;
   }
 
+  // Use the audio clock for both animation frames and input. A slow frame must
+  // not let a late press save a missed hold, or erase a newer hit's combo.
+  function advance(now) {
+    let missed = false;
+    while (nextNote < notes.length && notes[nextNote].time <= now + approach) {
+      const n = notes[nextNote++];
+      if (now - n.time > WINDOW.miss + EPS) {
+        judgeNote(n, "miss", now);
+        missed = true;
+      } else active.add(n);
+    }
+    for (const n of active) {
+      if (!n.judged && now - n.time > WINDOW.miss + EPS) {
+        judgeNote(n, "miss", n.time + WINDOW.miss);
+        missed = true;
+      }
+      if (n.holding && n.resumeAt != null && now + EPS >= n.resumeAt) {
+        if (inputs[n.lane].size) {
+          n.resumeAt = null;
+          n.el?.classList.add("hit");
+        } else if (now - n.resumeAt > WINDOW.miss + EPS) {
+          judgeNote(n, "miss", now);
+          missed = true;
+        }
+      }
+      if (n.holding && n.resumeAt == null && now >= n.time + n.dur) completeHold(n, now);
+      if (n.judged && !n.holding && (!n.el || now >= n.removeAt)) {
+        n.el?.remove();
+        n.el = null;
+        active.delete(n);
+      }
+    }
+    // Count every missed note, but avoid a burst of simultaneous sounds and
+    // animations when a frame catches up after a stall.
+    if (missed) feedback("miss", now);
+  }
+
+  function drawBars(now) {
+    const first = Math.max(0, Math.ceil(now / barDuration));
+    const last = Math.floor(Math.min(now + approach, lastNoteTime + barDuration) / barDuration);
+    for (const [i, line] of barLines) {
+      if (i < first || i > last) { line.remove(); barLines.delete(i); }
+    }
+    for (let i = first; i <= last; i++) {
+      let line = barLines.get(i);
+      if (!line) {
+        line = document.createElement("div");
+        line.className = "beat-line";
+        el.area.appendChild(line);
+        barLines.set(i, line);
+      }
+      line.style.transform = "translateY(" + (judgeYCache + (now - i * barDuration) * pxPerSec) + "px)";
+    }
+  }
+
+  function drawNote(n, now) {
+    const head = n.resumeAt ?? n.time;
+    if (head > now + approach) return;
+    const holding = n.holding && n.resumeAt == null;
+    if (!n.el) {
+      const d = document.createElement("div");
+      d.className = "note" + (n.dur > 0 ? " hold" : "");
+      if (n.double) d.classList.add("double");
+      if (holding) d.classList.add("hit");
+      if (!n.dur) d.textContent = "·";
+      el.notes[n.lane].appendChild(d);
+      n.el = d;
+    }
+    if (n.judged && !n.holding) return;
+    const y = holding ? judgeYCache : Math.min(judgeYCache * 1.05, judgeYCache + (now - head) * pxPerSec);
+    if (n.dur > 0) {
+      const h = Math.max(10, pxPerSec * (n.time + n.dur - (holding ? now : head)));
+      n.el.style.transform = "translateX(-50%) translateY(" + (y - h) + "px)";
+      n.el.style.height = h + "px";
+    } else {
+      n.el.style.transform = "translate(-50%, -50%) translateY(" + y + "px)";
+    }
+  }
+
   function tick() {
     if (state !== "playing") return;
     const now = elapsed();
-    const jy = judgeYpx();
-
-    /* 每小节辅助线下落 */
-    for (const b of barLines) {
-      if (b.time > now + approach) break;
-      if (!b.el) continue;
-      if (b.el.classList.contains("pre") && now >= b.time - approach) b.el.classList.remove("pre");
-      const p = Math.max(0, Math.min(1.05, (now - (b.time - approach)) / approach));
-      b.el.style.transform = "translateY(" + (p * jy) + "px)";
-      if (p > 1) { b.el.remove(); b.el = null; }
-    }
-
-    for (const n of notes) {
-      if (n.time > now + approach) break;
-      /* 兜底：分批预创建未赶上时同步创建（首个音符前必然已完成，一般不会走到） */
-      if (!n.el && !n.judged && now >= n.time - approach) precreateNoteEl(n);
-      if (!n.el) continue;
-      if (n.el.classList.contains("pre") && now >= n.time - approach) n.el.classList.remove("pre");
-
-      if (n.holding) {
-        /* 长按：底部亮头钉在判定线上，条向上缩短 */
-        const end = n.time + n.dur;
-        if (now >= end) {
-          completeHold(n);
-        } else {
-          const remain = Math.max(0, 1 - (now - n.time) / n.dur);
-          const h = Math.max(10, pxPerSec * n.dur * remain);
-          n.el.style.transform = "translateX(-50%) translateY(" + (jy - h) + "px)";
-          n.el.style.height = h + "px";
-        }
-      } else {
-        const p = Math.max(0, Math.min(1.05, (now - (n.time - approach)) / approach));
-        /* 底部亮头在下：元素顶端 = 头位置 - 条长 */
-        const y = p * jy - pxPerSec * n.dur;
-        n.el.style.transform = (n.dur > 0 ? "translateX(-50%)" : "translate(-50%, -50%)") + " translateY(" + y + "px)";
-      }
-
-      /* 自动漏判 */
-      if (!n.judged && now - n.time > WINDOW.miss) {
-        judgeNote(n, "miss");
-      }
-    }
-
-    for (const n of notes) {
-      if (n.el && n.judged && !n.holding && (now - n.time > 0.5)) {
-        n.el.remove();
-        n.el = null;
-      }
-    }
-
-    if (lastNoteTime > 0) {
-      const pct = Math.max(0, Math.min(100, Math.round((now / lastNoteTime) * 100)));
+    advance(now);
+    drawBars(now);
+    for (const n of active) drawNote(n, now);
+    const pct = Math.min(100, Math.max(0, Math.round(now / lastNoteTime * 100)));
+    if (pct !== progress) {
+      progress = pct;
       el.hudProgress.textContent = pct + "%";
+      if (el.timer?.style) el.timer.style.transform = "scaleX(" + pct / 100 + ")";
     }
-
-    if (lastNoteTime > 0 && now > lastNoteTime + (song.practice ? 0.22 : 1.2)) {
+    if (now > lastNoteTime + (song.practice ? 0.22 : 1.2)) {
       finish();
       return;
     }
     raf = requestAnimationFrame(tick);
   }
 
-  function precreateNoteEl(n) {
-    const d = document.createElement("div");
-    d.className = "note" + (n.dur > 0 ? " hold" : "") + " pre";
-    if (n.dur > 0) {
-      /* 条从底部亮头向上延伸，头初始在轨道顶部 */
-      d.style.height = pxPerSec * n.dur + "px";
-      d.style.transform = "translateX(-50%) translateY(-" + (pxPerSec * n.dur) + "px)";
-    } else {
-      d.textContent = "·";
-      d.style.transform = "translate(-50%, -50%)";
-    }
-    /* 双押音符套金边 */
-    if (doubleTimes[n.time]) d.classList.add("double");
-    el.notes[n.lane].appendChild(d);
-    n.el = d;
-  }
-
-  function judge(lane) {
-    if (state !== "playing") return;
-    held[lane] = true;
-    const now = elapsed();
-    let best = null;
-    for (const n of notes) {
+  function judge(lane, now) {
+    let best = null, distance = Infinity;
+    for (const n of active) {
       if (n.lane !== lane || n.judged) continue;
-      const dt = now - n.time;
-      if (Math.abs(dt) > WINDOW.miss) continue;
-      if (!best || Math.abs(dt) < Math.abs(best.dt)) best = { n, dt };
+      const dt = Math.abs(now - n.time);
+      if (dt <= WINDOW.miss + EPS && dt < distance) { best = n; distance = dt; }
     }
     if (!best) return;
-    const dt = best.dt;
-    const result = Math.abs(dt) <= WINDOW.perfect ? "perfect" : "good";
-    best.n.delta = dt;
-    judgeNote(best.n, result);
-    AudioEngine.playNote(best.n, AudioEngine.currentTime(), song.volume, currentRoot);
+    const result = distance <= WINDOW.perfect + EPS ? "perfect" : "good";
+    best.delta = now - best.time;
+    judgeNote(best, result, now);
+    feedback(result, now);
+    AudioEngine.playNote(best, AudioEngine.currentTime(), song.volume, rootAt(now));
   }
 
-  /* 松开按键：长按提前松手记漏接，但结尾附近（0.2s 内）松手视为完成 */
-  function release(lane) {
-    if (state !== "playing") return;
-    held[lane] = false;
-    const now = elapsed();
-    for (const n of notes) {
-      if (n.lane === lane && n.judged && n.holding) {
-        const remain = (n.time + n.dur) - now;
-        if (remain > 0.2) judgeNote(n, "miss");
-        else completeHold(n);
-      }
+  function release(lane, now) {
+    let missed = false;
+    for (const n of active) {
+      if (n.lane !== lane || !n.holding || n.resumeAt != null) continue;
+      if (n.time + n.dur - now > WINDOW.release + EPS) {
+        judgeNote(n, "miss", now);
+        missed = true;
+      } else completeHold(n, now);
     }
+    if (missed) feedback("miss", now);
   }
 
-  function judgeNote(n, result) {
+  function judgeNote(n, result, now) {
     if (n.holding && result === "miss") {
       stats[n.result]--;
       stats.score -= n.result === "perfect" ? 100 : 80;
@@ -378,16 +358,13 @@
       stats.perfect++;
       stats.score += 100;
       stats.combo++;
-      AudioEngine.sfxHit("perfect", currentRoot);
     } else if (result === "good") {
       stats.good++;
       stats.score += 80;
       stats.combo++;
-      AudioEngine.sfxHit("good", currentRoot);
     } else {
       stats.miss++;
       stats.combo = 0;
-      AudioEngine.sfxMiss(currentRoot);
     }
     stats.maxCombo = Math.max(stats.maxCombo, stats.combo);
     if (n.dur > 0 && result !== "miss") {
@@ -396,19 +373,21 @@
     if (n.el) {
       n.el.classList.add(result === "miss" ? "missed" : "hit");
     }
+    n.removeAt = now + (result === "miss" ? 0.34 : 0.25);
+  }
+
+  function feedback(result, now) {
+    if (result === "miss") AudioEngine.sfxMiss(rootAt(now));
+    else AudioEngine.sfxHit(result, rootAt(now));
     setAvatar(result);
     showPop(result);
     updateHud();
   }
 
-  function completeHold(n) {
+  function completeHold(n, now) {
     n.holding = false;
-    if (n.el) {
-      n.el.classList.add("hold-done");
-      setTimeout(() => {
-        if (n.el) { n.el.remove(); n.el = null; }
-      }, 120);
-    }
+    n.removeAt = now + 0.15;
+    n.el?.classList.add("hold-done");
   }
 
   function showPop(result) {
@@ -423,11 +402,13 @@
   function updateHud() {
     el.hudScore.textContent = stats.score;
     el.hudCombo.textContent = stats.combo;
-    if (el.avatarCombo) {
+    if (el.avatarCombo && window.SongLib?.Settings?.data?.focusPlay !== true) {
       el.avatarCombo.textContent = stats.combo;
-      el.avatarCombo.classList.remove("pop");
-      void el.avatarCombo.offsetWidth;
-      if (stats.combo > 0) el.avatarCombo.classList.add("pop");
+      clearTimeout(comboTimer);
+      if (stats.combo > 0) {
+        el.avatarCombo.classList.add("pop");
+        comboTimer = setTimeout(() => el.avatarCombo.classList.remove("pop"), 150);
+      } else el.avatarCombo.classList.remove("pop");
     }
   }
 
@@ -435,13 +416,10 @@
     if (state !== "playing") return;
     try {
       state = "finished";
-      clearInterval(timer);
-      timer = null;
       cancelAnimationFrame(raf);
       raf = null;
-      document.querySelectorAll(".beat-line").forEach((x) => x.remove());
-      barLines = [];
-      AudioEngine.stopBGM(); bgmSrc = null;
+      clearTrack();
+      AudioEngine.stopBGM();
       AudioEngine.silence();
       if (song.practice && round < song.practice.loops) {
         start(round + 1);
@@ -471,6 +449,17 @@
       el.stateTip.textContent = "完成！";
 
       $("review").textContent = Training.review(notes);
+      const retryBars = $("btn-retry-bars");
+      const spot = Training.weakSpot?.(song, notes);
+      if (retryBars) {
+        retryBars.hidden = !spot;
+        retryBars.onclick = null;
+        if (spot) {
+          const completedSong = song;
+          retryBars.textContent = "练习第 " + spot.first + (spot.first === spot.last ? "" : "–" + spot.last) + " 小节";
+          retryBars.onclick = () => Training.open(completedSong, spot);
+        }
+      }
       document.querySelector(".res-rks-line").hidden = !!song.practice;
       if (song.practice) {
         el.res.record.textContent = "练习 · 第 " + round + " 轮";
@@ -493,7 +482,9 @@
           const sv = document.getElementById("res-save");
           if (sv) sv.textContent = ok ? "✓ 成绩已保存到本地文件夹" :
             SongLib.storageOK() ? "已存入浏览器。可在曲库导出存档。" : "浏览器存储不可用，请在曲库导出存档。";
-        }).catch(() => {});
+        }).catch(() => {
+          if (token === session && state === "finished") el.res.save.textContent = "未能确认保存，请在曲库导出存档。";
+        });
       }
       // No status or score request during settlement. The player chooses whether to connect.
       if (window.Leaderboard?.isConfigured() && SongLib.BUILTIN.includes(song) && stats.score > 0) {
@@ -507,11 +498,18 @@
 
   function pause() {
     if (state !== "playing") return;
-    state = "paused";
     pausedAt = elapsed();
+    advance(pausedAt);
+    for (const n of active) {
+      if (!n.holding || n.resumeAt != null) continue;
+      // The head was already scored. Rejoin the remaining tail at the pause
+      // point without awarding another hit or changing its original grade.
+      if (n.time + n.dur - pausedAt <= WINDOW.release + EPS) completeHold(n, pausedAt);
+      else n.resumeAt = Math.max(n.time, pausedAt);
+    }
+    state = "paused";
     cancelAnimationFrame(raf); raf = null;
-    clearInterval(timer); timer = null;
-    AudioEngine.stopBGM(); bgmSrc = null;
+    AudioEngine.stopBGM();
     AudioEngine.silence();
     const ov = document.getElementById("pause-overlay");
     if (ov) ov.classList.remove("hidden");
@@ -533,46 +531,8 @@
     /* 播放前先停掉所有残留 BGM，确保不会与旧音乐叠加 */
     AudioEngine.stopBGM();
     playFrom(t0, resumeTime + offset - songOffset);
-    /* 重建节拍/和弦更新计时器 */
-    const spb = 60 / song.bpm;
-    beatIndex = Math.max(0, Math.floor(resumeTime / spb));
-    nextBeatTime = baseTime + songOffset + beatIndex * spb;
-    timer = setInterval(() => {
-      const now = AudioEngine.currentTime();
-      const prog = (song.prog && song.prog.length) ? song.prog : [{ r: 60, t: 4 }, { r: 55, t: 4 }, { r: 57, t: 3 }, { r: 53, t: 4 }];
-      while (nextBeatTime < now + 0.12) {
-        if (beatIndex % 4 === 0) {
-          const bar = Math.floor(beatIndex / 4);
-          const ch = prog[bar % prog.length];
-          currentRoot = ch.r;
-        }
-        beatIndex++;
-        nextBeatTime += spb;
-      }
-    }, 25);
-    /* 已打过的音符直接从轨道移除（不用重打），未打过的正常重放 */
-    for (const n of notes) {
-      if (n.judged) {
-        if (n.el) { try { n.el.remove(); } catch (e) {} n.el = null; }
-        if (n.holdEl) { try { n.holdEl.remove(); } catch (e) {} n.holdEl = null; }
-        n.holding = false;
-      }
-    }
-    /* 重建回退点之后的辅助线（已过的移除） */
-    document.querySelectorAll(".beat-line").forEach((x) => x.remove());
-    const area = document.querySelector(".play-area");
-    barLines.forEach((b) => {
-      if (b.time >= resumeTime - approach - 0.01) {
-        const d = document.createElement("div");
-        d.className = "beat-line pre";
-        area.appendChild(d);
-        b.el = d;
-      } else {
-        b.el = null;
-      }
-    });
+    clearTrack(true);
     inputs.forEach(keys => keys.clear());
-    held = [false, false];
     raf = requestAnimationFrame(tick);
     const ov = document.getElementById("pause-overlay");
     if (ov) ov.classList.add("hidden");
@@ -582,9 +542,8 @@
 
   function restart() {
     if (state !== "paused") return;
-    clearInterval(timer); timer = null;
     cancelAnimationFrame(raf); raf = null;
-    AudioEngine.stopBGM(); bgmSrc = null;
+    AudioEngine.stopBGM();
     AudioEngine.silence();
     const ov = document.getElementById("pause-overlay");
     if (ov) ov.classList.add("hidden");
@@ -596,34 +555,41 @@
   function exit() {
     session++;
     loadToken++;
+    song = null;
+    audioBuf = null;
+    const post = $("btn-offer-rank");
+    if (post) { post.hidden = true; post.onclick = null; }
+    const retry = $("btn-retry-bars");
+    if (retry) { retry.hidden = true; retry.onclick = null; }
     if (state === "playing" || state === "paused" || state === "finished") {
-      clearInterval(timer);
-      timer = null;
       cancelAnimationFrame(raf);
       raf = null;
-      document.querySelectorAll(".beat-line").forEach((x) => x.remove());
-      barLines = [];
-      AudioEngine.stopBGM(); bgmSrc = null;
+      clearTrack();
+      notes = [];
+      AudioEngine.stopBGM();
       AudioEngine.silence();
       const ov = document.getElementById("pause-overlay");
       if (ov) ov.classList.add("hidden");
       const bp = document.getElementById("btn-pause");
       if (bp) bp.textContent = "暂停";
       state = "idle";
-      el.notes[0].innerHTML = "";
-      el.notes[1].innerHTML = "";
-      el.pop.innerHTML = "";
       $("result-panel").classList.add("hidden");
     }
   }
 
   function press(lane, id) {
     if (state !== "playing" || inputs[lane].has(id)) return;
+    const now = elapsed();
+    advance(now);
     inputs[lane].add(id);
-    judge(lane);
+    judge(lane, now);
   }
   function lift(lane, id) {
-    if (inputs[lane].delete(id) && !inputs[lane].size) release(lane);
+    if (!inputs[lane].has(id)) return;
+    const now = state === "playing" ? elapsed() : null;
+    if (now != null) advance(now);
+    inputs[lane].delete(id);
+    if (now != null && !inputs[lane].size) release(lane, now);
   }
   window.addEventListener("blur", pause);
   document.addEventListener("visibilitychange", () => { if (document.hidden) pause(); });
@@ -646,7 +612,9 @@
     el.addEventListener("pointerdown", (e) => {
       e.preventDefault();
       if (state !== "playing") return;
-      if (el.hasPointerCapture && !el.hasPointerCapture(e.pointerId) && e.isTrusted) el.setPointerCapture(e.pointerId);
+      if (e.isTrusted && el.setPointerCapture && !el.hasPointerCapture?.(e.pointerId)) {
+        try { el.setPointerCapture(e.pointerId); } catch { /* Fall back to window release. */ }
+      }
       press(lane, e.pointerId);
     });
     for (const event of ["pointerup", "pointercancel", "lostpointercapture"]) {
@@ -659,6 +627,11 @@
   }
   bindTouchZone(document.getElementById("touch-left"), 0);
   bindTouchZone(document.getElementById("touch-right"), 1);
+  for (const event of ["pointerup", "pointercancel"]) {
+    window.addEventListener(event, e => {
+      for (const lane of [0, 1]) lift(lane, e.pointerId);
+    });
+  }
 
   window.Game = {
     loadSong,
@@ -666,6 +639,7 @@
     start,
     exit,
     warmup,
+    syncFocus,
     isPlaying() { return state === "playing"; },
     isPaused() { return state === "paused"; },
     pause,

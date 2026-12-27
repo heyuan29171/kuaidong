@@ -98,6 +98,7 @@
    * 按谱面 midi 演奏真实旋律；左右轨仍用音色区分（左三角波、右方波）。
    * keyMidi = 当前 BGM 和弦根音：无固定音高的音符会自动落在和弦音上，跟 BGM 走 */
   function playNote(note, t, songVolume, keyMidi) {
+    if (songVolume === 0) return;
     const vol = (songVolume || 0.3) * (note.lane === 1 ? 0.9 : 1.7);
     const type = note.lane === 1 ? "square" : "triangle";
     let midi = note.midi;
@@ -177,7 +178,7 @@
   }
 
   /* 把内置曲离线渲染成一段固定音频（旋律 + 轻柔和声 + 贝斯 + 轻鼓），返回 AudioBuffer */
-  async function renderSong(notes, bpm, prog) {
+  async function renderSong(notes, bpm, prog, allowWindows = true) {
     const sr = 44100;
     const spb = 60 / bpm;
     let last = 0;
@@ -187,25 +188,56 @@
     const progArr = (prog && prog.length) ? prog : [{ r: 60, t: 4 }, { r: 55, t: 4 }, { r: 57, t: 3 }, { r: 53, t: 4 }];
     const barDur = spb * 4;
     const bars = Math.max(1, Math.ceil(last / barDur) + 1);
-    /* 伴奏层：每小节和声 + 贝斯 + 鼓 */
-    for (let b = 0; b < bars; b++) {
-      const ch = progArr[b % progArr.length];
-      const barT = b * barDur;
-      padAt(off, ch.r, ch.t, barT, barDur * 1.35, 0.28);
-      bassAt(off, ch.r - 12, barT, barDur * 0.95, 0.5);
-      for (let k = 0; k < 4; k++) {
-        kickAt(off, barT + k * spb, k === 0 ? 0.3 : 0.16);
-        hatAt(off, barT + k * spb, 0.14);
+    // A long Web Audio graph spends most of its time visiting sources that
+    // have not started yet. Feed the same timeline to one context in windows.
+    let nextNote = 0, nextBar = 0;
+    function schedule(until) {
+      /* 伴奏层：每小节和声 + 贝斯 + 鼓 */
+      while (nextBar < bars && nextBar * barDur < until) {
+        const b = nextBar++;
+        const ch = progArr[b % progArr.length];
+        const barT = b * barDur;
+        padAt(off, ch.r, ch.t, barT, barDur * 1.35, 0.28);
+        bassAt(off, ch.r - 12, barT, barDur * 0.95, 0.5);
+        for (let k = 0; k < 4; k++) {
+          kickAt(off, barT + k * spb, k === 0 ? 0.3 : 0.16);
+          hatAt(off, barT + k * spb, 0.14);
+        }
+      }
+      /* 旋律层：八音盒播放谱面旋律 */
+      while (nextNote < notes.length && notes[nextNote].time < until) {
+        const n = notes[nextNote++];
+        const midi = n.midi != null ? n.midi : 72;
+        const freq = 440 * Math.pow(2, (midi - 69) / 12);
+        const nd = (n.dur && n.dur > 0.2) ? n.dur : 0.5;
+        bellAt(off, freq, n.time, 0.7, 0.35, nd);
       }
     }
-    /* 旋律层：八音盒播放谱面旋律 */
-    for (const n of notes) {
-      const midi = n.midi != null ? n.midi : 72;
-      const freq = 440 * Math.pow(2, (midi - 69) / 12);
-      const nd = (n.dur && n.dur > 0.2) ? n.dur : 0.5;
-      bellAt(off, freq, n.time, 0.7, 0.35, nd);
+    const span = 3;
+    const lead = 0.125;
+    if (!allowWindows || typeof off.suspend !== "function" || typeof off.resume !== "function" ||
+        dur <= span + lead || notes.some((n,i) => i && n.time < notes[i-1].time)) {
+      schedule(Infinity);
+      return off.startRendering();
     }
-    return off.startRendering();
+    // Suspend at the Web Audio clock boundary before the next unscheduled
+    // source. Sustained sounds already in the graph keep ringing across it.
+    const boundaries = [];
+    for (let t = span; t + lead < dur; t += span) boundaries.push(t);
+    schedule(span + lead);
+    try {
+      const checkpoints = boundaries.map((t, i) => Promise.resolve().then(() => off.suspend(t)).then(() => {
+        schedule(i === boundaries.length - 1 ? Infinity : t + span + lead);
+        return off.resume();
+      }));
+      // Install all checkpoints before the audio thread starts.
+      const start = Promise.resolve().then(() => off.startRendering());
+      const [complete] = await Promise.all([start, ...checkpoints]);
+      return complete;
+    } catch {
+      // Some engines expose these APIs but reject an offline suspension.
+      return renderSong(notes, bpm, prog, false);
+    }
   }
 
   /* 柔和和声：根音 + 三度 + 五度 + 八度，长包络（渲染用） */
